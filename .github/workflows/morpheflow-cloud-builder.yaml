@@ -50,16 +50,12 @@ jobs:
       - name: Download Morphe Desktop JAR
         run: |
           mkdir -p tools
-          # Dynamically resolve latest Morphe Desktop release with fallback to 1.20.0 (Morphe Patcher 2.0+ engine)
-          LATEST_TAG=$(curl -s "https://api.github.com/repos/MorpheApp/morphe-desktop/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' | sed 's/^v//')
-          MORPHE_VERSION="${LATEST_TAG:-1.20.0}"
-          echo "[*] Downloading Morphe Desktop v${MORPHE_VERSION} with high-speed Morphe Patcher 2.0+ engine..."
-          wget -q -O "tools/morphe.jar" \
-            "https://github.com/MorpheApp/morphe-desktop/releases/download/v${MORPHE_VERSION}/morphe-desktop-${MORPHE_VERSION}-all.jar" || \
-          wget -q -O "tools/morphe.jar" \
-            "https://github.com/MorpheApp/morphe-desktop/releases/download/v1.20.0/morphe-desktop-1.20.0-all.jar"
-          ls -lh tools/morphe.jar
-          java -jar tools/morphe.jar -v || true
+          # The pipeline verifies and updates Desktop 2.x for official patches.
+          # Keep the older CLI available for legacy community bundles.
+          wget -q -O tools/morphe.jar https://github.com/MorpheApp/morphe-desktop/releases/download/v1.20.0/morphe-desktop-1.20.0-all.jar
+          echo "679f579b3ad743ac0ca697ef71e57430d00be59411b04494afd1845c43fb79f0  tools/morphe.jar" | sha256sum -c -
+          wget -q -O tools/morphe-desktop-2.7.0-all.jar https://github.com/MorpheApp/morphe-desktop/releases/download/v2.7.0/morphe-desktop-2.7.0-all.jar
+          echo "7d6a28a58bd772f80646f6c4aa3bf5fae7836ded0702705750a5bd5d6144b583  tools/morphe-desktop-2.7.0-all.jar" | sha256sum -c -
 
       - name: Sync configuration and state from Cloudflare Worker (if available)
         env:
@@ -90,6 +86,12 @@ jobs:
                   os.makedirs('tools/morpheflow-data/state', exist_ok=True)
                   with open('tools/morpheflow-data/config.yaml', 'w') as f:
                       yaml.dump(config, f)
+
+                  sources = config.get('app_sources') or {}
+                  if sources:
+                      source_path = Path('tools/morpheflow-data/app_sources.yaml')
+                      defaults = yaml.safe_load(source_path.read_text()) if source_path.is_file() else {}
+                      source_path.write_text(yaml.safe_dump({**(defaults or {}), **sources}))
 
                   if repo_versions:
                       with open('tools/morpheflow-data/state/repo_versions.json', 'w') as f:
@@ -131,7 +133,7 @@ jobs:
                       pkg_opts = pkg_obj.get('options', {})
                       if pkg_id and isinstance(pkg_opts, dict):
                           for owner, opt_data in pkg_opts.items():
-                              if opt_data:
+                              if isinstance(opt_data, (dict, list)) and opt_data:
                                   opt_path = Path('tools/morpheflow-data/options') / pkg_id / f"{owner}_options.json"
                                   opt_path.parent.mkdir(parents=True, exist_ok=True)
                                   content = [opt_data] if isinstance(opt_data, dict) else opt_data
@@ -238,15 +240,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Find newly compiled APKs (> 1MB)
-          APK_FILES=$(find apps/patched -name "*.apk" -size +1M 2>/dev/null || true)
+          APK_FILES=$(find apps/patched -mindepth 3 -maxdepth 3 -name "*.apk" -size +1M 2>/dev/null || true)
           
           if [ -n "$APK_FILES" ]; then
             REPO="${{ github.repository }}"
             
             for apk in $APK_FILES; do
               fname=$(basename "$apk")
-              ver_dir=$(basename $(dirname "$apk"))
-              pkg_dir=$(basename $(dirname $(dirname "$apk")))
+              version_path=$(dirname "$apk")
+              ver_dir=$(basename "$version_path")
+              pkg_dir=$(basename "$(dirname "$version_path")")
               
               app_name=$(python3 -c "import os, json; cat=json.load(open('tools/morpheflow-data/state/morphe_catalog.json')) if os.path.exists('tools/morpheflow-data/state/morphe_catalog.json') else {}; print(cat.get('store',{}).get('${pkg_dir}',{}).get('name') or '')" 2>/dev/null || true)
               if [ -z "$app_name" ] || [ "$app_name" = "None" ]; then
@@ -295,6 +298,11 @@ jobs:
                   --notes-file "$PER_APP_NOTES" \
                   --latest=false || gh release upload "${PER_APP_TAG}" "$apk" -R "${REPO}" --clobber
               fi
+              for variant in "$version_path"/variants/*.apk; do
+                if [ -f "$variant" ]; then
+                  gh release upload "$PER_APP_TAG" "$variant" -R "$REPO" --clobber
+                fi
+              done
               rm -f "$PER_APP_NOTES" "$PER_APP_TITLE_FILE"
             done
             

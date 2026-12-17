@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import filecmp
 import requests
 import hashlib
 import subprocess
@@ -32,6 +33,11 @@ def parse_version_tuple(ver_line: str) -> tuple:
     return (major, minor, patch, is_stable, pre_num)
 
 class Morphe:
+    def cli_for(self, repos):
+        if any(repo.rstrip("/").lower() == "https://github.com/morpheapp/morphe-patches" for repo in repos):
+            return self.desktop
+        return self.morphe_location if self.morphe_location.is_file() else self.desktop
+
 
     def __init__(self, project_root: Path, original_dir: Path, patched_dir: Path, architecture: str, detailed_app_list: dict[str, dict], repo_details: dict[str, dict], low_spec_mode: bool, force: bool) -> None:
         self.project_root = project_root
@@ -50,6 +56,8 @@ class Morphe:
         self.patched_dir = patched_dir
         self.state_dir = data_dir / "state"
         self.morphe_location = project_root / "tools" / "morphe.jar"
+        import desktop
+        self.desktop = desktop.refresh(project_root)
         
         self.repo_versions_json = self.state_dir / "repo_versions.json"
         self.options_checksum_json = self.state_dir / "options_checksum.json"
@@ -82,6 +90,7 @@ class Morphe:
             if p.is_file():
                 logger.info(f"[*] Using keystore from KEYSTORE_PATH: {p}")
                 return p
+            raise FileNotFoundError("Configured signing key is missing")
 
         # 2. Base64 encoded secret from env (useful for CI secrets)
         b64_keystore = os.getenv("MORPHEFLOW_KEYSTORE_BASE64") or os.getenv("AUTOMORPH_KEYSTORE_BASE64")
@@ -90,12 +99,13 @@ class Morphe:
         if b64_keystore and not target_path.is_file() and not legacy_path.is_file():
             try:
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(target_path, "wb") as f:
-                    f.write(base64.b64decode(b64_keystore))
+                content = base64.b64decode("".join(b64_keystore.split()), validate=True)
+                with open(target_path, "xb") as f:
+                    f.write(content)
                 logger.info(f"[✓] Restored persistent keystore from KEYSTORE_BASE64: {target_path}")
                 return target_path
-            except Exception as e:
-                logger.error(f"[!] Failed to decode KEYSTORE_BASE64: {e}")
+            except ValueError:
+                raise ValueError("Invalid signing key in environment") from None
 
         # 3. Dedicated persistent repository keystore
         if target_path.is_file():
@@ -115,6 +125,8 @@ class Morphe:
         # 5. If none exists, auto-generate morpheflow.keystore
         target_path.parent.mkdir(parents=True, exist_ok=True)
         logger.info(f"[*] Generating new permanent MorpheFlow keystore at {target_path}...")
+        self.keystore_path = target_path
+        self._init_keystore_credentials()
         try:
             gen_cmd = [
                 "keytool",
@@ -128,10 +140,10 @@ class Morphe:
                 "-keypass", self.keystore_entry_password,
                 "-dname", "CN=MorpheFlow, OU=MorpheFlow, O=MorpheFlow, L=Internet, ST=Global, C=XX"
             ]
-            subprocess.run(gen_cmd, check=True, capture_output=True, text=True)
+            subprocess.run(gen_cmd, check=True, capture_output=True, text=True, errors="replace")
             logger.info(f"[✓] Successfully generated persistent keystore: {target_path}")
-        except Exception as e:
-            logger.warning(f"[!] Could not run keytool to pre-generate keystore ({e}). Morphe CLI will create it on patch execution.")
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError("Cannot create signing key. Check keytool and data volume permissions.") from None
 
         return target_path
 
@@ -142,7 +154,7 @@ class Morphe:
             r = subprocess.run(
                 ["keytool", "-list", "-keystore", str(keystore_path), "-storepass", password],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 check=False
             )
             return r.returncode == 0
@@ -156,7 +168,7 @@ class Morphe:
             r = subprocess.run(
                 ["keytool", "-list", "-keystore", str(keystore_path), "-storepass", password],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 check=False
             )
             if r.returncode == 0:
@@ -396,7 +408,8 @@ class Morphe:
                         continue
 
                 if response.status_code == 200:
-                    tag = response.json().get("tag_name")
+                    self.repo_details[repo]["release_payload"] = response.json()
+                    tag = self.repo_details[repo]["release_payload"].get("tag_name")
                     if tag:
                         self.repo_details[repo]['tag_name'] = tag
                     repo_version[repo] = re.findall(r"\d+", tag) if tag else []
@@ -727,7 +740,7 @@ class Morphe:
                     opt_cmd += ["-Xms256m", "-Xmx1024m", "-Djava.awt.headless=true"]
                 opt_cmd += [
                     "-jar",
-                    str(self.morphe_location),
+                    str(self.cli_for([repo])),
                     "options-create",
                     "-p",
                     str(cached_repo),
@@ -739,7 +752,7 @@ class Morphe:
                 result = subprocess.run(
                     opt_cmd,
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                 )
                 
@@ -1009,7 +1022,7 @@ class Morphe:
                 list_cmd += ["-Xms256m", "-Xmx1024m", "-Djava.awt.headless=true"]
             list_cmd += [
                 "-jar",
-                str(self.morphe_location),
+                str(self.cli_for([repo])),
                 "list-patches",
                 "-u",
                 "--patches",
@@ -1020,7 +1033,7 @@ class Morphe:
             result = subprocess.run(
                 list_cmd,
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 check=False,
             )
 
@@ -1036,26 +1049,19 @@ class Morphe:
                         continue
 
                     patch_name = patch_search.group(1).strip()
-                    package_names = re.findall(r"Package name:\s*(\S+)", block)
-                    version_search = re.search(r"Compatible versions:\s*(.+)", block)
+                    # A patch can list several apps with different version constraints.
+                    sections = re.split(r"Package name:\s*(\S+)", block)
+                    if len(sections) > 1:
+                        for pkg, metadata in zip(sections[1::2], sections[2::2]):
+                            match = re.search(r"Compatible versions:\s*(\S+)", metadata)
+                            ver_str = match[1] if match else "0.0.0"
+                            for alias, details in enabled_patches_per_app.get(pkg, {}).items():
+                                if details.get(repo) == patch_name:
+                                    versions = enabled_patches_per_app_versions.setdefault(pkg, {})
+                                    versions.setdefault(alias, {})[repo] = (
+                                        patch_name, parse_version_tuple(ver_str), ver_str
+                                    )
 
-                    # 1. Parse versions (take the first listed compatible version or default to (0, 0, 0, 0, 0))
-                    if version_search:
-                        first_ver_line = version_search.group(1).strip().splitlines()[0]
-                        tup_ver = parse_version_tuple(first_ver_line)
-                        ver_str = first_ver_line.strip() if first_ver_line.strip() else "0.0.0"
-                    else:
-                        tup_ver = (0, 0, 0, 0, 0)
-                        ver_str = "0.0.0"
-
-                    # 2. Package-specific patches
-                    if package_names:
-                        for pkg in package_names:
-                            if pkg in enabled_patches_per_app:
-                                for alias, details in enabled_patches_per_app[pkg].items():
-                                    if repo in details and details[repo] == patch_name:
-                                        enabled_patches_per_app_versions.setdefault(pkg, {}).setdefault(alias, {})[repo] = (patch_name, tup_ver, ver_str)
-                    
                     # 3. Genuine universal patches (check if any configured app wants this patch)
                     else:
                         for app_pkg, aliases in enabled_patches_per_app.items():
@@ -1078,13 +1084,16 @@ class Morphe:
                 for repo_detials in aliase_details.values():
                     tup_ver = repo_detials[1]
                     str_ver = repo_detials[2]
-                    version.add((tup_ver, str_ver))
+                    # Unrestricted patches run on the constrained base too. They
+                    # must not introduce a second, newer upstream candidate.
+                    if str_ver and str_ver.strip().lower() not in ("0.0.0", "latest", "any", "any / latest"):
+                        version.add((tup_ver, str_ver))
 
             sorted_versions = sorted(version, key=lambda item: item[0], reverse=True)
 
             package_req_tup[package_name] = [ver_str for _, ver_str in sorted_versions]
 
-        # Ensure all configured packages in detailed_patch_list have a version requirement
+        # Resolve versions only for packages matched by the selected bundles.
         # If no explicit version was dictated by patches, fallback to community catalog recommended version or "0.0.0"
         cat_file = self.data_dir / "state" / "morphe_catalog.json"
         cat_store = {}
@@ -1096,6 +1105,9 @@ class Morphe:
                 pass
 
         for package_name in self.detailed_patch_list:
+            if not enabled_patches_per_app_versions.get(package_name):
+                logger.warning("Skipping %s: no matching enabled patches in connected repositories", package_name)
+                continue
             if package_name not in package_req_tup or not package_req_tup[package_name]:
                 rec_ver = cat_store.get(package_name, {}).get("recommended_version") or cat_store.get(package_name, {}).get("target_version")
                 if rec_ver:
@@ -1106,6 +1118,10 @@ class Morphe:
                     package_req_tup[package_name] = ["0.0.0"]
                     logger.info(f"[*] Package '{package_name}' has no patch version requirement; defaulting to latest upstream (0.0.0)")
 
+        self.recommended_versions = {
+            pkg: versions[0] for pkg, versions in package_req_tup.items()
+            if versions and versions[0] not in ("0.0.0", "latest", "any")
+        }
         return package_req_tup
 
 #################################
@@ -1249,6 +1265,8 @@ class Morphe:
             return False
 
     def check_options_to_use(self, package_name: str, target_version: str, latest: bool, enabled_patches_per_app_versions: dict, run: int) -> tuple[set[str], Path]:
+        if not enabled_patches_per_app_versions.get(package_name):
+            raise ValueError(f"No compatible enabled patches found for {package_name}")
         if run == 1:
             repos = self.check_repo_reqs(enabled_patches_per_app_versions[package_name], target_version)
             options_to_use = self.merge_target_repos(package_name, repos, target_version)
@@ -1346,7 +1364,7 @@ class Morphe:
                 f"-Djava.io.tmpdir={tmp_dir}",
             ]
 
-        cmd += ["-jar", str(self.morphe_location), "patch"]
+        cmd += ["-jar", str(self.cli_for(repos)), "patch"]
 
         if not repos:
             logger.error(" └── [!] Repo list is empty.")
@@ -1368,7 +1386,7 @@ class Morphe:
 
             cmd += ["--patches", str(mpp_path)]
 
-        if striplibs and self.arch:
+        if striplibs and self.arch and self.arch != "universal":
             cmd += ["--striplibs", self.arch]
 
         # Dedicated isolated temporary directory for scratch files (prevents I/O locks during parallel patch runs)
@@ -1377,7 +1395,8 @@ class Morphe:
         cmd += ["-t", str(patch_scratch_dir)]
 
         # Morphe Patcher 2.0+ optimized bytecode mode
-        cmd += ["--bytecode-mode=STRIP_FAST"]
+        if self.cli_for(repos) == self.morphe_location:
+            cmd += ["--bytecode-mode=STRIP_FAST"]
 
         patch_id = self.get_patch_version_identifier(repos)
         if patch_id:
@@ -1401,6 +1420,17 @@ class Morphe:
         if not input_package or not input_package.is_file():
             logger.error(f"No apk or xapk found for {package_name}, version: {version_name}")
             return False, dest, f"No APK or XAPK found for {package_name} v{version_name}"
+
+        from architecture import PatchResult, compatible
+        if not compatible(input_package, self.arch):
+            return False, dest, f"Base APK incompatible with {self.arch}"
+        if hasattr(self, "cache_root"):
+            cache = self.cache_root / package_name / version_name / self.arch
+            cache.mkdir(parents=True, exist_ok=True)
+            cached = cache / input_package.name
+            # A staged cache hit needs no write access to the original file.
+            if not cached.is_file() or not filecmp.cmp(input_package, cached, shallow=False):
+                shutil.copy2(input_package, cached)
 
         if package_name == "com.instaprime.android":
             self.harden_instaprime_binary(input_package)
@@ -1428,12 +1458,17 @@ class Morphe:
                     logger.info(f"[*] Retrying patch for {package_name} v{version_name} (attempt {attempt_retry + 1}/{max_patch_retries})...")
                 else:
                     logger.info(f"[*] Attempting to patch package: {package_name}, version: {version_name}...")
-                logger.debug(f"Patch command:\n{cmd}\n")
-                subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=900)
+                logger.debug("Using patch CLI %s", self.cli_for(repos).name)
+                subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=True, timeout=900)
 
                 if output_dest.is_file():
                     logger.info(f" └── [✓] Successfully patched {package_name} v{version_name}")
-                    self.write_patched_json(package_name, version_name, repos, strat, attempt, options_to_use, output_dest, result_dest, patch_id)
+                    metadata = PatchResult(package_name, version_name, repos, strat, attempt, options_to_use,
+                                           output_dest, result_dest, patch_id)
+                    if hasattr(self, "pending_result"):
+                        self.pending_result = metadata
+                    else:
+                        self.write_patched_json(*metadata)
                     return True, output_dest, None
                 else:
                     logger.error(" └── [!] Java exited with code 0, but output APK was not found.")
@@ -1483,10 +1518,11 @@ class Morphe:
         applied_patches = {}
         patch_aliases = {}
 
+        results = {}
         try:
             with open(result_dset, "r", encoding="utf-8") as r:
                 results = json.load(r)
-        except json.JSONDecodeError:
+        except (OSError, json.JSONDecodeError):
             logger.warning(f"Unable to open results file for {package_name} v{version_name}")
             pass
 
@@ -1544,6 +1580,7 @@ class Morphe:
             'applied_patches': applied_patches,
             'patch_aliases': patch_aliases,
             'location': str(output),
+            'recommended_version': getattr(self, 'recommended_versions', {}).get(package_name),
             'filename': output.name,
             **package_size,
             'sha256': package_sha,
@@ -1558,8 +1595,10 @@ class Morphe:
 
         patched_data.setdefault(package_name, {})[version_name] = entry
 
-        with open(patched_json, "w", encoding="utf-8") as f:
+        temporary = patched_json.with_suffix(".tmp")
+        with temporary.open("w", encoding="utf-8") as f:
             json.dump(patched_data, f, indent=2)
+        temporary.replace(patched_json)
 
         if result_dset.is_file():
             try:

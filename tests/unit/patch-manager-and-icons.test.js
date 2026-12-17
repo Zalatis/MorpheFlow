@@ -74,7 +74,7 @@ test('App Drawer: Embedded Patch Manager with Active, Matched, and Universal Sep
 
   // Verify saving persists patches into app.options
   assert.ok(appJs.includes('for (const [key, item] of currentDrawerPatchesState.entries())'), 'saveAppDrawerChanges must persist drawer patches state');
-  assert.ok(appJs.includes('app.options[repo].patches[item.name]'), 'saveAppDrawerChanges must group patches into app.options by repo');
+  assert.ok(appJs.includes('await mfSaveOptions(currentDrawerPkg, currentDrawerPatchesState, currentDrawerBundles'), 'saveAppDrawerChanges must persist per-repository patch states');
 });
 
 test('App Drawer: Patch Bundle Repositories rendered as collapsible dropdown collapsed by default', () => {

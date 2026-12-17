@@ -6,7 +6,7 @@ RUN apk add --no-cache \
     ca-certificates-bundle \
     binutils
 
-ARG JLINK_MODULES=java.base,java.desktop,java.logging,java.naming,java.sql,java.xml,jdk.net,java.management,jdk.unsupported,jdk.crypto.ec
+ARG JLINK_MODULES=java.base,java.net.http,java.desktop,java.logging,java.naming,java.sql,java.xml,jdk.net,java.management,jdk.unsupported,jdk.crypto.ec
 
 RUN mkdir -p /rootfs/opt/java /rootfs/morpheflow/tools && \
     jlink \
@@ -21,11 +21,18 @@ RUN KEYSTORE=$(find /usr/lib/jvm -name cacerts | head -n 1) && \
     test -n "$KEYSTORE" && \
     cp -L "$KEYSTORE" /rootfs/opt/java/runtime/lib/security/cacerts && \
     test -s /rootfs/opt/java/runtime/lib/security/cacerts && \
-    /rootfs/opt/java/runtime/bin/java -version
+    /rootfs/opt/java/runtime/bin/java --describe-module java.net.http && test -x /rootfs/opt/java/runtime/bin/keytool
+
+# Keep the legacy CLI for community bundles built against the 1.x API.
+RUN wget -q -O /rootfs/morpheflow/tools/morphe-desktop-2.7.0-all.jar \
+    https://github.com/MorpheApp/morphe-desktop/releases/download/v2.7.0/morphe-desktop-2.7.0-all.jar && \
+    echo "7d6a28a58bd772f80646f6c4aa3bf5fae7836ded0702705750a5bd5d6144b583  /rootfs/morpheflow/tools/morphe-desktop-2.7.0-all.jar" | sha256sum -c -
 
 ARG MORPHE_VERSION=1.20.0
+ARG MORPHE_SHA256=679f579b3ad743ac0ca697ef71e57430d00be59411b04494afd1845c43fb79f0
 RUN wget -q -O /rootfs/morpheflow/tools/morphe-desktop-${MORPHE_VERSION}-all.jar \
     "https://github.com/MorpheApp/morphe-desktop/releases/download/v${MORPHE_VERSION}/morphe-desktop-${MORPHE_VERSION}-all.jar" && \
+    echo "${MORPHE_SHA256}  /rootfs/morpheflow/tools/morphe-desktop-${MORPHE_VERSION}-all.jar" | sha256sum -c - && \
     ln -sf "/morpheflow/tools/morphe-desktop-${MORPHE_VERSION}-all.jar" /rootfs/morpheflow/tools/morphe.jar
 
 

@@ -15,6 +15,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from functools import lru_cache
+from threading import Lock
 from typing import Any
 import requests
 
@@ -447,6 +449,9 @@ def download_repo_mpp(owner: str, repo_name: str, log_fn: Any = None) -> Path | 
 def generate_options_via_cli(mpp_path: Path, package: str, target_file: Path, log_fn: Any = None) -> bool:
     """Executes morphe options-create directly on target_file using local .mpp and morphe.jar."""
     jar_path = get_morphe_jar_path()
+    if mpp_path.parent.name.lower() == "morpheapp-morphe-patches":
+        from scripts.desktop import current
+        _, jar_path = current(PROJECT_ROOT)
     if not jar_path:
         msg = "morphe.jar not found under tools/, cannot run options-create CLI."
         logger.warning(msg)
@@ -625,3 +630,45 @@ def ensure_app_options(package: str, repos: list[str] | None = None, force: bool
     log(f"Discovery complete for {safe_pkg}. Total options files: {len(result.get('files', {}))}, Total patches: {total_patches}")
     return result
 
+
+# Read defaults independently of the user's saved enabled flags.
+_defaults_lock = Lock()
+
+
+@lru_cache(maxsize=8)
+def _official_defaults(jar: Path, bundle: Path, digest: str) -> dict[str, bool]:
+    if hashlib.sha256(bundle.read_bytes()).hexdigest() != digest:
+        raise ValueError("Bundle version changed")
+    try:
+        proc = subprocess.run(
+            ["java", "-Xmx512m", "-Djava.awt.headless=true", "-jar", str(jar),
+             "list-patches", "-u", "--patches", str(bundle), "--with-packages"],
+            capture_output=True, text=True, errors="replace", timeout=45, check=True,
+        )
+    except subprocess.SubprocessError as exc:
+        raise RuntimeError("Could not list official patches") from exc
+    defaults = {}
+    for block in proc.stdout.split("Index: ")[1:]:
+        name = re.search(r"^Name:[ \t]*(.+)$", block, re.M)
+        flag = re.search(r"^Enabled:[ \t]*(true|false)\s*$", block, re.M | re.I)
+        if name and flag:
+            defaults[name[1].strip()] = flag[1].lower() == "true"
+    if not defaults:
+        raise ValueError("Missing patch metadata")
+    return defaults
+
+
+def official_patch_defaults(package: str) -> dict[str, bool]:
+    options = get_owner_options(package, "MorpheApp") or {}
+    meta = options.get("meta") or {}
+    digest = meta.get("sha256")
+    # Match the official build pipeline. tools/morphe.jar is the legacy CLI.
+    from scripts.desktop import current
+    _, jar = current(PROJECT_ROOT)
+    source = Path(meta.get("source") or "").name
+    bundle = PATCHES_CACHE_DIR / "MorpheApp-morphe-patches" / source
+    if not digest or not jar.is_file() or not bundle.is_file() or bundle.suffix not in (".mpp", ".jar"):
+        raise ValueError("Missing official bundle or options")
+    with _defaults_lock:
+        defaults = _official_defaults(jar, bundle, digest)
+    return {name: defaults[name] for name in options["patches"] if name in defaults}

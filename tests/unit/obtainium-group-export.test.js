@@ -56,3 +56,96 @@ test('Obtainium: Frontend app.js builds valid Obtainium payload with GitHub Rele
   assert.match(appJs, /function\s+downloadObtainiumJson/);
   assert.match(appJs, /function\s+openDirectObtainiumDeepLink/);
 });
+
+test('Obtainium QR pages encode each selected app locally and respect individual requests', async () => {
+  const {runInNewContext} = await import('node:vm');
+  const js = name => fs.readFileSync(path.join(ROOT_DIR, 'web/frontend/js', name), 'utf8');
+  const code = js('app.js');
+  const views = {canvas: {getContext: () => ({fillRect() {}})}};
+  let opened = 0;
+  const dialog = {
+    querySelector: key => (views[key] ??= {}),
+    showModal: () => opened++
+  };
+  const ctx = {
+    document: {getElementById: () => dialog},
+    obtainiumSelectedApps: new Set(['first', 'second']),
+    getAppDisplayName: pkg => pkg,
+    getObtainiumDeepLink: pkg => 'obtainium://app/' + encodeURIComponent(JSON.stringify({id: pkg}))
+  };
+  const qr = runInNewContext(js('qrcode.js') + '\nqrcode;', {});
+  const links = [];
+  ctx.qrcode = (...args) => {
+    const encoder = qr(...args);
+    const add = encoder.addData;
+    encoder.addData = (link, mode) => { links.push(link); add(link, mode); };
+    return encoder;
+  };
+  runInNewContext(code.slice(code.indexOf('function getObtainiumRedirectUrl('), code.indexOf('function openObtainiumHelper(')), ctx);
+  runInNewContext(code.slice(code.indexOf('function openObtainiumQR('), code.indexOf('function openObtainiumModal(')), ctx);
+  ctx.openObtainiumQR();
+  assert.equal(views['#qr-prev'].disabled, true);
+  views['#qr-next'].onclick();
+  assert.equal(views['#qr-next'].disabled, true);
+  views['#qr-prev'].onclick();
+  ctx.obtainiumSelectedApps.clear();
+  ctx.openObtainiumQR();
+  assert.equal(opened, 1);
+  ctx.openObtainiumQR('single');
+  assert.equal(views.nav.hidden, true);
+  assert.equal(views.canvas.hidden, false);
+  assert.deepEqual(links.map(link => {
+    const url = new URL(link);
+    assert.equal(url.origin + url.pathname, 'https://apps.obtainium.imranr.dev/redirect');
+    return url.searchParams.get('r');
+  }), ['first', 'second', 'first', 'single'].map(ctx.getObtainiumDeepLink));
+});
+
+test('Obtainium preserves four apps for direct import and creates four singular helper links', async () => {
+  const {runInNewContext} = await import('node:vm');
+  const code = fs.readFileSync(path.join(ROOT_DIR, 'web/frontend/js/app.js'), 'utf8');
+  const pkgs = ['weather', 'youtube', 'photos', 'music'];
+  const links = [];
+  const list = {replaceChildren() { links.length = 0; }, append(a) { links.push(a); }, get childElementCount() {return links.length;}};
+  const ctx = {
+    obtainiumSelectedApps: new Set(pkgs),
+    getAppDisplayName: id => id,
+    buildObtainiumAppPayload: id => ({id, name:'Weather & Radar'}),
+    getObtainiumDeepLink: id => 'obtainium://app/' + encodeURIComponent(JSON.stringify({id, name:'Weather & Radar'})),
+    document: {createElement: () => ({}), getElementById: () => ({querySelector: () => list, showModal() {}})}
+  };
+  runInNewContext(code.slice(code.indexOf('function getObtainiumDirectDeepLink('), code.indexOf('function updateObtainiumExportJson(')),ctx);
+  const direct = ctx.getObtainiumDirectDeepLink();
+  assert.ok(direct.startsWith('obtainium://apps/'));
+  assert.deepEqual(JSON.parse(decodeURIComponent(direct.slice('obtainium://apps/'.length))).map(a=>a.id), pkgs);
+  ctx.openObtainiumHelper();
+  assert.deepEqual(links.map(a => new URL(a.href).searchParams.get('r')), pkgs.map(ctx.getObtainiumDeepLink));
+});
+
+test('Obtainium HTML feeds extract the base version with or without patch and ABI suffixes', async () => {
+  const {runInNewContext} = await import('node:vm');
+  const js = fs.readFileSync(path.join(ROOT_DIR, 'web/frontend/js/app.js'), 'utf8');
+  const ctx = {
+    window: {location: {origin: 'https://example.org'}},
+    state: {configuredApps: []}, morpheCatalogData: null, obtainiumSourceMode: 'edge',
+    getFallbackAppName: pkg => pkg, getObtainiumRepoSlug: () => ''
+  };
+  runInNewContext(js.slice(js.indexOf('function buildObtainiumAppPayload('), js.indexOf('function openObtainiumQR(')), ctx);
+  for (const [pkg, version, suffix] of [
+    ['de.wetteronline.wetterapp','2026.19','_v1.9.0_patched_arm64-v8a'],
+    ['com.google.android.apps.youtube.music','9.35.54','_v2.6.0_patched_armeabi-v7a'],
+    ['com.google.android.youtube','21.35.448','_v2.6.0_patched_universal'],
+    ['com.google.android.apps.photos','8.3.0.1032258758','_v1.20.0_patched'],
+    ['org.example.app','2.3-beta','_patched_x86_64'],
+    ['org.example.app','1.0','_patched']
+  ]) {
+    const link = ctx.getObtainiumDeepLink(pkg);
+    const config = JSON.parse(decodeURIComponent(link.slice('obtainium://app/'.length)));
+    const settings = JSON.parse(config.additionalSettings);
+    const url = 'https://example.org/files/' + pkg + '/' + version + '/' + pkg + '_' + version + suffix + '.apk';
+    const regex = new RegExp(settings.versionExtractionRegEx);
+    assert.ok(new RegExp(settings.apkFilterRegEx).test(url));
+    assert.equal(regex.exec(url)?.[Number(settings.matchGroupToUse)], version);
+    assert.equal(regex.test(url + '.bak'), false);
+  }
+});

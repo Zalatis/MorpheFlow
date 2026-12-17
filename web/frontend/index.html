@@ -78,8 +78,8 @@
   <!-- Google Fonts: Geist & Geist Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="preload" as="style" href="css/morphe.css?v=2.4.4">
-  <link rel="stylesheet" href="css/morphe.css?v=2.4.4">
+  <link rel="preload" as="style" href="css/morphe.css?v=2.4.4-5">
+  <link rel="stylesheet" href="css/morphe.css?v=2.4.4-5">
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=block" />
 </head>
@@ -347,16 +347,16 @@
         <div class="store-header-bar" style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 1rem;">
           <div class="store-subnav">
             <button class="store-subtab active" id="btn-subtab-apps" data-subtab="apps">
-              Applications (1,354)
+              Applications
             </button>
             <button class="store-subtab" id="btn-subtab-bundles" data-subtab="bundles">
-              Patch Bundles (365)
+              Patch Bundles
             </button>
           </div>
           <div style="display: flex; align-items: center; gap: 0.625rem; flex-wrap: wrap;">
             <div class="badge badge-accent" id="store-sync-badge" style="display: inline-flex; align-items: center; gap: 0.375rem; font-size: 0.6875rem; font-weight: 600;">
               <span class="pulse-dot" style="width: 6px; height: 6px;"></span>
-              <span id="store-sync-text">Hourly Scan Active</span>
+              <span id="store-sync-text">Catalog</span>
             </div>
             <button class="btn-secondary btn-sm" id="btn-sync-catalog-now" onclick="syncCommunityCatalogNow()" style="display: inline-flex; align-items: center; gap: 0.375rem; padding: 0.35rem 0.625rem;" title="Scan Morphe community ecosystem now">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" id="icon-sync-catalog"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"></path></svg>
@@ -372,7 +372,7 @@
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap;">
             <div class="store-search-wrap" style="flex: 1; min-width: 240px; margin-bottom: 0;">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-              <input type="text" placeholder="Search 1,354 community apps, packages, mutators…" id="store-search-input">
+              <input type="text" placeholder="Search applications, packages or repositories…" id="store-search-input">
             </div>
             
             <div style="display: flex; align-items: center; gap: 0.625rem; flex-wrap: wrap;">
@@ -397,7 +397,7 @@
           </div>
           
           <div class="category-pills" id="store-category-pills" style="margin-bottom: 0;">
-            <button class="cat-pill active" data-cat="all">All (1,354)</button>
+            <button class="cat-pill active" data-cat="all">All</button>
             <button class="cat-pill" data-cat="Tools & Utilities">Tools & Utilities</button>
             <button class="cat-pill" data-cat="Productivity">Productivity</button>
             <button class="cat-pill" data-cat="Lifestyle, Fitness & Sports">Fitness & Sports</button>
@@ -428,15 +428,13 @@
     <main id="view-pipeline" class="view-panel" style="display: none;">
       <section class="terminal-tray pipeline-view-tray">
         <div class="log-tray-bar">
-          <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
-            <div class="log-session-label" id="terminal-session-label">
-              GitHub Actions // Cloud Patcher
-            </div>
-            <span class="badge badge-secondary" id="pipeline-status-badge">Idle</span>
-            <span class="badge badge-outline" id="pipeline-target-badge" style="display: none;">All Targets</span>
+          <div class="pipeline-summary">
+            <div class="log-session-label" id="terminal-session-label">Pipeline Logs</div>
+            <span class="badge badge-secondary" id="pipeline-status-badge" role="status">Idle</span>
             <span class="badge badge-outline" id="pipeline-duration-badge" style="display: none;">Duration: --</span>
+            <span id="pipeline-target-badge" style="display: none;"></span>
           </div>
-          <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+          <div class="pipeline-log-tools">
             <label style="display: flex; align-items: center; gap: 0.35rem; font-size: 0.75rem; color: var(--text-muted); cursor: pointer; user-select: none;">
               <input type="checkbox" id="pipeline-autoscroll" checked style="accent-color: var(--accent);"> Auto-scroll
             </label>
@@ -446,10 +444,12 @@
             <button class="btn-secondary" id="btn-term-copy" style="font-size: 0.75rem; padding: 0.3rem 0.65rem;">
               <span class="material-symbols-rounded" style="font-size: 0.9rem;">content_copy</span> Copy Log
             </button>
+          </div>
+          <div class="pipeline-actions" role="group" aria-label="Pipeline controls">
             <button class="btn-primary" id="btn-pipeline-run" style="font-size: 0.75rem; padding: 0.3rem 0.65rem;">
               <span class="material-symbols-rounded" style="font-size: 0.9rem;">play_arrow</span> Run Pipeline
             </button>
-            <button class="btn-secondary" id="btn-term-stop" style="display: none; font-size: 0.75rem; padding: 0.3rem 0.65rem; color: var(--status-danger);">
+            <button class="btn-secondary" id="btn-term-stop" disabled style="font-size: 0.75rem; padding: 0.3rem 0.65rem; color: var(--status-danger);">
               <span class="material-symbols-rounded" style="font-size: 0.9rem;">stop</span> Stop Pipeline
             </button>
           </div>
@@ -627,12 +627,12 @@
         </div>
 
         <div style="margin-top: 1rem;">
-          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem;">
+          <div class="section-heading-row" style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem;">
             <label class="form-label" style="margin-bottom: 0;">Available Patch Bundles & Mutators</label>
-            <div style="display: flex; gap: 0.5rem;">
-              <button type="button" class="btn-link" onclick="toggleAllProvPatches(true)" style="font-size: 0.75rem; color: var(--accent-base); background: none; border: none; cursor: pointer;">Select All</button>
-              <span style="color: var(--border-hairline);">|</span>
-              <button type="button" class="btn-link" onclick="toggleAllProvPatches(false)" style="font-size: 0.75rem; color: var(--text-muted); background: none; border: none; cursor: pointer;">Clear All</button>
+            <div class="patch-selection-actions" role="group" aria-label="Select patches to provision">
+              <button type="button" class="btn-micro" onclick="toggleAllProvPatches(true)">All</button>
+              <button type="button" class="btn-micro" onclick="toggleAllProvPatches('recommended')">Recommended</button>
+              <button type="button" class="btn-micro" onclick="toggleAllProvPatches(false)">None</button>
             </div>
           </div>
 
@@ -739,7 +739,11 @@
               <h3 style="font-size: 0.8125rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); margin: 0;">Active Enforced Patches</h3>
               <span class="badge" id="applied-count-badge">0 Active</span>
             </div>
-            <button type="button" class="btn-micro" id="btn-clear-applied" onclick="clearAllAppliedPatches()">Uncheck All</button>
+            <div class="patch-selection-actions" role="group" aria-label="Select patches across all connected sources">
+              <button type="button" class="btn-micro" onclick="toggleManageBundleAll(null, true)">All</button>
+              <button type="button" class="btn-micro" onclick="toggleManageBundleAll(null, 'recommended')">Recommended</button>
+              <button type="button" class="btn-micro" id="btn-clear-applied" onclick="clearAllAppliedPatches()">None</button>
+            </div>
           </div>
           <div id="applied-active-list" class="applied-active-list">
             <!-- Dynamically populated active patches -->
@@ -755,7 +759,7 @@
               <h3 style="font-size: 0.8125rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); margin: 0;">Available Community Patches & Sources</h3>
               <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.125rem;">Select additional patches or enable bundles from compatible community repositories</div>
             </div>
-            <div style="display: flex; gap: 0.375rem;">
+            <div class="patch-selection-actions" role="group" aria-label="Expand or collapse patch sources">
               <button type="button" class="btn-micro" onclick="expandAllManageBundles(true)">Expand All</button>
               <button type="button" class="btn-micro" onclick="expandAllManageBundles(false)">Collapse</button>
             </div>
@@ -797,6 +801,30 @@
   </div>
 
   <!-- Modal: Obtainium Group Export & Sync -->
+  <dialog id="obtainium-helper" aria-labelledby="helper-title">
+    <form method="dialog">
+      <h3 id="helper-title">Open via Obtainium</h3>
+      <button class="btn-secondary btn-sm" autofocus>Close</button>
+    </form>
+    <p>The web helper opens one app at a time. Choose an app to send its configuration to apps.obtainium.imranr.dev.</p>
+    <div class="helper-links"></div>
+  </dialog>
+
+  <dialog id="obtainium-qr" aria-labelledby="qr-title">
+    <form method="dialog">
+      <h3 id="qr-title">Import into Obtainium</h3>
+      <button class="btn-secondary btn-sm" autofocus>Close</button>
+    </form>
+    <p id="qr-app" aria-live="polite"></p>
+    <canvas aria-label="Obtainium import QR code"></canvas>
+    <p id="qr-instructions">Scan with your phone and open the link in Obtainium.</p>
+    <nav aria-label="Selected apps">
+      <button class="btn-secondary btn-sm" type="button" id="qr-prev">Previous</button>
+      <span id="qr-position"></span>
+      <button class="btn-secondary btn-sm" type="button" id="qr-next">Next</button>
+    </nav>
+  </dialog>
+
   <div class="modal-overlay" id="modal-obtainium" onclick="closeObtainiumModal(event)">
     <div class="modal-container" style="max-width: 680px; width: 94vw;" onclick="event.stopPropagation()">
       <div class="modal-head">
@@ -806,7 +834,7 @@
             <span class="badge badge-accent" style="font-size: 0.625rem;">Direct Release Feed</span>
           </h2>
           <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.125rem;">
-            Select applications to sync directly into Obtainium updater on Android with zero 401 errors.
+            Choose apps to import into Obtainium on Android.
           </div>
         </div>
         <button class="btn-icon" onclick="closeObtainiumModal()" title="Close">
@@ -814,26 +842,28 @@
         </button>
       </div>
 
-      <div class="modal-body" style="padding: 1.25rem; max-height: 72vh; overflow-y: auto;">
+      <div class="modal-body">
         <!-- Top Toolbar: App Search & Batch Selection Controls -->
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.75rem;">
+        <div class="obtainium-tools">
           <div class="store-search-wrap" style="flex: 1; min-width: 200px; margin-bottom: 0;">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
             <input type="text" id="obtainium-search-input" placeholder="Search configured apps to export..." oninput="filterObtainiumApps(this.value)" style="font-size: 0.75rem; padding: 0.45rem 0.625rem 0.45rem 2rem;">
           </div>
           <div style="display: flex; align-items: center; gap: 0.375rem; flex-shrink: 0;">
             <span class="badge badge-accent" id="obtainium-selected-count" style="font-weight: 700; font-size: 0.6875rem;">0 Selected</span>
-            <button type="button" class="btn-micro" onclick="toggleAllObtainiumApps(true)">Select All</button>
-            <button type="button" class="btn-micro" onclick="toggleAllObtainiumApps(false)">Clear All</button>
+            <div class="patch-selection-actions" role="group" aria-label="Select applications to export">
+              <button type="button" class="btn-micro" onclick="toggleAllObtainiumApps(true)">Select All</button>
+              <button type="button" class="btn-micro" onclick="toggleAllObtainiumApps(false)">Clear All</button>
+            </div>
           </div>
         </div>
 
         <!-- Feed Source Mode Switcher -->
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; background: var(--surface-sunken); border: 1px solid var(--border-hairline); border-radius: var(--radius-sm); padding: 0.375rem 0.625rem; margin-bottom: 0.75rem; flex-wrap: wrap;">
+        <div class="obtainium-source" style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; background: var(--surface-sunken); border: 1px solid var(--border-hairline); border-radius: var(--radius-sm); padding: 0.375rem 0.625rem; margin-bottom: 0.75rem; flex-wrap: wrap;">
           <span style="font-size: 0.75rem; font-weight: 600; color: var(--text-secondary);">Source Mode:</span>
           <div style="display: flex; gap: 0.25rem;">
-            <button type="button" class="btn-micro active" id="obtainium-mode-edge" onclick="setObtainiumSourceMode('edge')" title="Recommended: Streams directly through MorpheFlow edge without needing a GitHub PAT">⚡ Edge Worker (Private-Safe)</button>
-            <button type="button" class="btn-micro" id="obtainium-mode-github" onclick="setObtainiumSourceMode('github')" title="Direct GitHub Releases (Requires Personal Access Token in Obtainium settings for private repos)">🐙 GitHub Releases</button>
+            <button type="button" class="btn-micro active" id="obtainium-mode-edge" onclick="setObtainiumSourceMode('edge')" title="Recommended: Streams directly through MorpheFlow edge without needing a GitHub PAT">MorpheFlow feed</button>
+            <button type="button" class="btn-micro" id="obtainium-mode-github" onclick="setObtainiumSourceMode('github')" title="Direct GitHub Releases (Requires Personal Access Token in Obtainium settings for private repos)">GitHub Releases</button>
           </div>
         </div>
 
@@ -846,7 +876,7 @@
         <div id="obtainium-note-edge" style="padding: 0.625rem 0.75rem; background: var(--surface-sunken); border: 1px solid var(--border-hairline); border-radius: var(--radius-sm); margin-bottom: 0.875rem; display: flex; align-items: flex-start; gap: 0.5rem;">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--accent-base); flex-shrink: 0; margin-top: 0.125rem;"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
           <div style="font-size: 0.75rem; color: var(--text-secondary); line-height: 1.4;">
-            <strong>⚡ Edge Worker Source (Recommended):</strong> Streams APK updates directly through your MorpheFlow Cloudflare Worker edge. <strong>100% private-repo safe</strong> with zero GitHub Personal Access Token (PAT) setup required on your device!
+            Obtainium checks this MorpheFlow server for updates. Use an address your phone can reach.
           </div>
         </div>
 
@@ -854,7 +884,7 @@
         <div id="obtainium-note-github" style="padding: 0.625rem 0.75rem; background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.25); border-radius: var(--radius-sm); margin-bottom: 0.875rem; display: none; align-items: flex-start; gap: 0.5rem;">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: #f59e0b; flex-shrink: 0; margin-top: 0.125rem;"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
           <div style="font-size: 0.75rem; color: var(--text-secondary); line-height: 1.4;">
-            <strong>Private Repository Notice:</strong> Since <code style="font-family: var(--font-mono); color: #f59e0b;">wiwek13/MorpheFlow</code> is private, you <strong>must</strong> enter a GitHub Personal Access Token once in Obtainium (<strong>Settings ➔ App Sources ➔ GitHub ➔ API Token</strong>) to avoid "Could not find a suitable release" errors.
+            For a private repository, configure your GitHub token in Obtainium on your phone.
           </div>
         </div>
 
@@ -867,28 +897,26 @@
         </details>
       </div>
 
-      <div class="drawer-footer" style="padding: 1rem 1.25rem; background: var(--surface-raised); display: flex; flex-direction: column; gap: 0.625rem;">
+      <div class="drawer-footer">
         <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; width: 100%;">
           <button class="btn-secondary btn-sm" onclick="closeObtainiumModal()">Close</button>
-          <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+          <div class="obtainium-actions">
             <button class="btn btn-secondary btn-sm" onclick="downloadObtainiumJson()" id="btn-download-obtainium-json" title="Download backup file to import via Obtainium > Import from File">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-              <span>Download .json File</span>
+              <span>Save JSON</span>
             </button>
             <button class="btn btn-secondary btn-sm" onclick="copyObtainiumJson()" id="btn-copy-obtainium-json" title="Copy configuration to clipboard">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
               <span>Copy JSON</span>
             </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-obtainium-qr" onclick="openObtainiumQR()">QR Code</button>
             <a class="btn btn-primary btn-sm" href="#" onclick="openDirectObtainiumDeepLink(event)" id="btn-open-obtainium-direct" style="text-decoration: none; display: inline-flex; align-items: center; gap: 0.375rem;" title="Directly launch Obtainium and import selected applications">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
               <span>Open in Obtainium</span>
             </a>
           </div>
         </div>
-        <div id="obtainium-helper-bar" style="display: flex; align-items: center; justify-content: flex-end; gap: 0.375rem; font-size: 0.6875rem; color: var(--text-muted); width: 100%;">
-          <span>If your browser restricts direct app opening:</span>
-          <a id="btn-open-obtainium-redirect" href="#" target="_blank" rel="noopener" style="color: var(--accent-base); text-decoration: underline; font-weight: 600;">Open via Web Redirect Helper</a>
-        </div>
+        <button type="button" class="btn-micro" id="btn-open-obtainium-redirect" onclick="openObtainiumHelper()">Open via Web Redirect Helper</button>
       </div>
     </div>
   </div>
@@ -1246,6 +1274,7 @@
   <div id="toast-container" style="position: fixed; bottom: 24px; right: 24px; display: flex; flex-direction: column; gap: 8px; z-index: 200;"></div>
 
   <!-- Client Application Logic -->
-  <script src="js/app.js?v=2.4.4"></script>
+  <script src="js/qrcode.js?v=2.0.4"></script>
+  <script src="js/app.js?v=2.4.4-7"></script>
 </body>
 </html>

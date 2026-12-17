@@ -1768,20 +1768,10 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
     
     // Default repository fallback if none provided
     const defaultRepo = 'https://github.com/MorpheApp/morphe-patches';
-    let repos: string[] = [];
-    if (Array.isArray(body.all_repos) && body.all_repos.length > 0) {
-      repos = body.all_repos.map((r: any) => String(r).trim()).filter(Boolean);
-    } else if (Array.isArray(body.repos) && body.repos.length > 0) {
-      repos = body.repos.map((r: any) => String(r).trim()).filter(Boolean);
-    } else if (body.repo && typeof body.repo === 'string') {
-      repos = [body.repo.trim()];
-    } else if (body.repo_url && typeof body.repo_url === 'string') {
-      repos = [body.repo_url.trim()];
-    } else if (existing?.repos && existing.repos.length > 0) {
-      repos = existing.repos;
-    } else {
-      repos = [defaultRepo];
-    }
+    const selected = body.editing && Array.isArray(body.connected_repos)
+      ? body.connected_repos : existing?.repos || [];
+    const repos: string[] = [...new Set<string>(selected.map((r: string) => String(r).trim()).filter(Boolean))];
+    if (!repos.length) repos.push(defaultRepo);
 
     // Build options structure with enabled patches
     const options: Record<string, any> = existing?.options ? JSON.parse(JSON.stringify(existing.options)) : {};
@@ -1791,6 +1781,7 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
         if (!pName) continue;
         const pRepo = (typeof p === 'object' && (p.repo || p.repo_url)) ? String(p.repo || p.repo_url).trim() : repos[0];
         
+        if (!repos.includes(pRepo)) continue;
         // Normalize owner from repo slug
         let owner = 'default';
         try {
@@ -1809,12 +1800,11 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
           };
         }
         if (!options[owner].patches) options[owner].patches = {};
-        options[owner].patches[pName] = { enabled: true };
-
-        if (pRepo && !repos.includes(pRepo)) {
-          repos.push(pRepo);
-        }
+        options[owner].patches[pName] = { enabled: p.enabled !== false, options: p.options };
       }
+    }
+    if (['universal', 'arm64-v8a', 'armeabi-v7a'].includes(body.target_arch)) {
+      options.target_arch = body.target_arch;
     }
 
     if (body.base_apk_url) {
@@ -1824,7 +1814,7 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
     const saved = await storage.savePackage({
       package: pkg,
       package_name: appName,
-      enabled: true,
+      enabled: body.enabled ?? existing?.enabled ?? true,
       repos: repos,
       patch_aliases: existing?.patch_aliases || [],
       options: options,
@@ -2096,15 +2086,17 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
   if (path === '/api/run/logs' && method === 'GET') {
     const logs = await storage.getRunLogs();
     const lastRun = await storage.getLastRunInfo();
-    const activeLock = await storage.getActiveLock();
-    const now = Date.now() / 1000;
-    const isRunning = Boolean(activeLock && (!activeLock.expires_at || activeLock.expires_at > now));
+    const locks = await storage.getActiveLocks();
+    const active = locks[locks.length - 1] || null;
+    const isRunning = Boolean(active);
 
     return json({
       lines: logs.logs,
-      run_id: logs.run_id,
-      run_info: lastRun,
-      active_lock: activeLock,
+      run_id: active?.run_id || logs.run_id,
+      run_info: active || lastRun,
+      active_run: active,
+      active_lock: active,
+      active_packages: locks.map(lock => lock.package).filter(Boolean),
       is_running: isRunning,
       status: isRunning ? 'running' : (lastRun?.status || 'idle'),
     });

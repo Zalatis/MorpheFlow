@@ -2,6 +2,7 @@ from pathlib import Path
 import yaml
 import os
 import re
+from architecture import build_variants, preferences, TARGETS
 from downloader import Downloader
 from morphe import Morphe
 from dotenv import load_dotenv
@@ -33,7 +34,6 @@ def main(project_root: Path, conf: dict) -> None:
 
         raw_target = os.getenv("TARGET_PACKAGE") or (sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None)
         target_pkgs = [p.strip() for p in raw_target.split(",") if p.strip()] if raw_target and raw_target.strip() else []
-        target_pkg = target_pkgs[0] if len(target_pkgs) == 1 else None
 
         if target_pkgs:
             force = True
@@ -45,7 +45,7 @@ def main(project_root: Path, conf: dict) -> None:
                 detailed_app_list = matched
                 repo_details = {r: details for r, details in repo_details.items() if r in all_target_repos}
             else:
-                logger.warning(f"[!] None of the target packages {target_pkgs} were found in configured apps list.")
+                raise ValueError("No requested package is configured and enabled")
         
         morphe = Morphe(project_root, original_dir, patched_dir, architecture, detailed_app_list, repo_details, low_spec_mode, force)
         downlader = Downloader(original_dir, architecture, project_root)
@@ -59,16 +59,20 @@ def main(project_root: Path, conf: dict) -> None:
         sources = project_root / "tools" / "morpheflow-data" / "app_sources.yaml"
         if not sources.is_file():
             sources = project_root / "tools" / "automorph-data" / "app_sources.yaml"
-        download_list = check_patched_version(package_version_req, patched_dir, architecture, sources, force)
+        targets = preferences(morphe.data_dir)
+        for app in conf.get("packages") or []:
+            target = (app.get("options") or {}).get("target_arch")
+            if target in TARGETS:
+                targets.setdefault(app.get("package") or app.get("package_name"), target)
+        download_list = check_patched_version(package_version_req, patched_dir, architecture, sources, force, targets)
 
-        if target_pkgs:
-            download_list = {k: v for k, v in download_list.items() if k in target_pkgs}
+        download_list = {k: v for k, v in download_list.items() if k in detailed_app_list}
 
         def _execute_single_package(package_name, details):
-            scanned_repos = detailed_app_list[package_name]['repos']
+            scanned_repos = detailed_app_list.get(package_name, {}).get('repos', [])
             try:
-                res, dest, attempt_details, applied_repos, run, winning_attempt = patch_piepline(
-                    package_name, details, downlader, morphe, enabled_patches, patched_dir, striplibs, force
+                res, dest, attempt_details, applied_repos, run, winning_attempt = build_variants(
+                    patch_piepline, targets, package_name, details, downlader, morphe, enabled_patches, patched_dir, striplibs, force
                 )
                 return package_name, res, dest, attempt_details, applied_repos, run, winning_attempt, scanned_repos
             except Exception as e:
@@ -187,13 +191,11 @@ def check_env(project_root: Path):
     except Exception as e:
         logger.error(f"Failed to load environment file: {e}")
 
-    if not os.getenv("SMTP_USERNAME") or not os.getenv("SMTP_PASSWORD"):
-        logger.warning(f"[*] No SMTP_USERNAME, or SMTP_PASSWORD specified in enviroment. Unable to send email.")
 
 def parse_yaml(conf: dict) -> tuple: 
     low_spec_mode = conf.get("low_spec_mode", False)
-    architecture = conf["architecture"]
-    striplibs = conf["striplibs"]
+    architecture = conf.get("architecture", "universal")
+    striplibs = conf.get("striplibs", False)
     max_original_packages = conf.get('max_original_packages')
     max_patched_packages = conf.get('max_patched_packages')
 
@@ -202,14 +204,14 @@ def parse_yaml(conf: dict) -> tuple:
 
     for package in conf.get("packages") or []:
 
-        if not package:
+        if not package or package.get("enabled") is False:
             continue
 
         aliase_map = {}
         package_name = package.get('package') or package.get('package_name')
         if not package_name:
             continue
-        repos = package.get('repos') or []
+        repos = package.get('repos') or ['https://github.com/MorpheApp/morphe-patches']
 
         patch_aliases = package.get('patch_aliases') or []
 
@@ -238,7 +240,7 @@ def parse_yaml(conf: dict) -> tuple:
 
     return architecture, striplibs, detailed_app_list, repo_details, low_spec_mode, max_original_packages, max_patched_packages
 
-def check_patched_version(package_req: list, patched: Path, arch: str, sources: Path, force: bool):
+def check_patched_version(package_req: dict, patched: Path, arch: str, sources: Path, force: bool, targets=None):
     logger.debug(f"\npackage_req:\n{package_req}\n")
     needs_patching = {}
 
@@ -250,14 +252,12 @@ def check_patched_version(package_req: list, patched: Path, arch: str, sources: 
 
         # Check for staged custom base APK in apps/original/<package_name>/
         orig_pkg_dir = patched.parent / "original" / package_name
-        staged_custom_ver = None
         if orig_pkg_dir.is_dir():
             staged_apks = [f for f in orig_pkg_dir.glob("*.apk") if f.is_file() and f.parent == orig_pkg_dir]
             for s_apk in staged_apks:
                 try:
                     s_ver = APK(s_apk).version_name
                     if s_ver:
-                        staged_custom_ver = s_ver
                         logger.info(f" ├── [✓] Found staged custom base APK for {package_name}: v{s_ver} ({s_apk.name})")
                         patched_custom_dir = patched_package_path / s_ver
                         existing_patched = [f for f in patched_custom_dir.glob("*.apk") if f.is_file()] if patched_custom_dir.is_dir() else []
@@ -273,7 +273,15 @@ def check_patched_version(package_req: list, patched: Path, arch: str, sources: 
 
             if version is None or str(version).strip().lower() in ("0.0.0", "any", "latest", "any / latest"):
                 logger.info(f" ├── [!] No version requirement for {package_name}. Looking for most up-to-date version for download...")
-                version_dict = apkpure_fetcher.get_latest_version(package_name, arch, sources)
+                target = (targets or {}).get(package_name, arch)
+                version_dict = {"version": None}
+                for abi in TARGETS if target == "universal" else (target,):
+                    try:
+                        version_dict = apkpure_fetcher.get_latest_version(package_name, abi, sources)
+                        if version_dict.get("version"):
+                            break
+                    except Exception:
+                        logger.exception("Could not resolve %s (%s)", package_name, abi)
                 version = version_dict['version']
                 version_tup = version_dict['version'], True
 
@@ -282,7 +290,7 @@ def check_patched_version(package_req: list, patched: Path, arch: str, sources: 
                 continue
 
             if force:
-                logger.info(" └── Forced via MorpheFlow console. Added to needs patching list..")
+                logger.info(" └── Forced via MorpheFlow console. Added to needs patching list.")
                 target_versions_set.add(version_tup)
                 first_it = False
                 continue
@@ -313,7 +321,10 @@ def check_patched_version(package_req: list, patched: Path, arch: str, sources: 
             target_versions_set.add(version_tup)
 
         if target_versions_set:
-            needs_patching[package_name] = {'target_versions': sorted(target_versions_set, key=lambda v: v[0], reverse=True), 'patch_attempt': 0}
+            # Preserve the CLI's version order (e.g. 21.10 before 21.9).
+            priority = {value: index for index, value in enumerate(version_list)}
+            ordered = sorted(target_versions_set, key=lambda v: (priority.get(v[0], len(priority)), not v[1]))
+            needs_patching[package_name] = {'target_versions': ordered, 'patch_attempt': 0}
 
 
     logger.info("\n[*] SUMMARY: Packages in download list:")

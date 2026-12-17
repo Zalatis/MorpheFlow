@@ -368,6 +368,8 @@ MorpheFlow provides native first-class support for [Obtainium](https://github.co
 
 ## 📚 Documentation Hub
 
+- [Self-hosted pipeline, source selection, Desktop updates and migration](docs/pipeline.md)
+
 Explore comprehensive guides in our **[Documentation Hub](docs/README.md)**:
 
 * ⚡ **[Cloudflare Workers Setup Guide](docs/cloudflare-workers-setup.md)**: Deep dive into D1 database schemas, edge routing, and GitHub Actions cloud runners.

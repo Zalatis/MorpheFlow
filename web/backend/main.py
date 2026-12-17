@@ -22,6 +22,7 @@ from pydantic import BaseModel
 
 from . import config_manager, mutex, options_manager, update_checker
 from .runner import runner
+from . import portal
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("morpheflow.api")
@@ -320,13 +321,28 @@ async def startup_event() -> None:
         PROJECT_ROOT / "tools" / "automorph-data",
         PROJECT_ROOT / "tools" / "morphe-data",
     ]:
-        d.mkdir(parents=True, exist_ok=True)
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except PermissionError as exc:
+            raise RuntimeError(f"Cannot create {d}. Check mounted directory permissions (Docker UID 1000).") from exc
 
     # Ensure default config.yaml and app_sources.yaml exist
     config_manager.ensure_config_exists()
 
     # Apply configured system timezone
     config_manager.apply_timezone()
+
+    from scripts.desktop import refresh
+
+    async def update_desktop():
+        while True:
+            try:
+                await asyncio.to_thread(refresh, PROJECT_ROOT)
+            except OSError:
+                logger.exception("Cannot read Morphe Desktop cache")
+            await asyncio.sleep(3600)
+
+    app.state.desktop_updater = asyncio.create_task(update_desktop())
 
     # Start background scheduler
     asyncio.create_task(scheduler_background_loop())
@@ -433,6 +449,34 @@ async def get_status() -> dict[str, Any]:
     }
 
 
+@app.get("/api/catalog/sync")
+@app.post("/api/catalog/sync")
+def catalog_sync(request: Request):
+    from scripts import apkpure_fetcher
+
+    refresh = request.method == "POST"
+    try:
+        data = apkpure_fetcher.get_morphe_catalog(force_refresh=refresh, require_fresh=refresh)
+        path = apkpure_fetcher.get_morphe_catalog_path()
+        return {
+            "last_synced_at": int(path.stat().st_mtime * 1000) if path.exists() else None,
+            "total_apps": len(data.get("store", {})),
+            "total_bundles": len(data.get("bundles", [])),
+        }
+    except (RuntimeError, OSError):
+        logger.warning("Catalog sync failed", exc_info=True)
+        return JSONResponse({"error": "Could not refresh the community catalog. Previous data retained."}, status_code=502)
+
+
+@app.get("/api/patch-defaults/{package}")
+def official_patch_defaults(package: str):
+    try:
+        return {"defaults": options_manager.official_patch_defaults(package)}
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning("Cannot read official patch defaults: %s", exc)
+        raise HTTPException(503, "Official patch defaults unavailable for this bundle version.") from exc
+
+
 @app.get("/api/catalog")
 async def get_catalog(refresh: bool = False) -> Response:
     """
@@ -440,11 +484,7 @@ async def get_catalog(refresh: bool = False) -> Response:
     with official Morphe default applications and the MorpheApp/morphe-patches bundle.
     """
     try:
-        import sys
-        scripts_dir = str(PROJECT_ROOT / "scripts")
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        import apkpure_fetcher
+        from scripts import apkpure_fetcher
 
         data = apkpure_fetcher.get_morphe_catalog(force_refresh=refresh)
         return JSONResponse(data)
@@ -691,6 +731,10 @@ async def stop_run() -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(e))
 
 
+app.include_router(portal.router)
+app.add_exception_handler(OSError, portal.storage_error)
+
+
 @app.post("/api/run/{package}")
 async def trigger_single_package_run(package: str) -> dict[str, Any]:
     return await _trigger_pipeline(package=package, source="manual")
@@ -825,7 +869,7 @@ async def api_list_patched_files(path: str = "") -> dict[str, Any]:
 
 
 @app.get("/files")
-@app.get("/files/{subpath:path}")
+@app.api_route("/files/{subpath:path}", methods=["GET", "HEAD"])
 async def serve_patched_files(request: Request, subpath: str = "") -> Response:
     """
     Serves files from apps/patched/.
@@ -841,6 +885,9 @@ async def serve_patched_files(request: Request, subpath: str = "") -> Response:
         target_path.relative_to(patched_root)
     except ValueError:
         raise HTTPException(status_code=403, detail="Forbidden")
+
+    if not target_path.exists():
+        target_path = portal.variant_file(patched_root, subpath) or target_path
 
     if not target_path.exists():
         raise HTTPException(status_code=404, detail="File or folder not found")

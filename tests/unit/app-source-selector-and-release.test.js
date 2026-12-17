@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { execSync } from 'node:child_process';
 
 test('App Source Selector & Verifier: app.js contains provider dropdown and live verifier', () => {
@@ -31,10 +33,10 @@ test('App Source Selector & Verifier: app.js contains provider dropdown and live
 });
 
 test('Clean Release Generator: generate_release_notes.py produces compliant title and notes', () => {
-  const outTitle = '/tmp/test_release_title.txt';
-  const outNotes = '/tmp/test_release_notes.md';
+  const outTitle = join(tmpdir(), 'test_release_title.txt');
+  const outNotes = join(tmpdir(), 'test_release_notes.md');
 
-  const cmd = `python3 scripts/generate_release_notes.py --pkg "com.spocky.projengmenu" --name "Projectivy Launcher" --version "4.73" --apk "README.md" --repo "wiwek13/MorpheFlow" --out-notes "${outNotes}" --out-title "${outTitle}"`;
+  const cmd = `${process.platform === 'win32' ? 'python' : 'python3'} scripts/generate_release_notes.py --pkg "com.spocky.projengmenu" --name "Projectivy Launcher" --version "4.73" --apk "README.md" --repo "wiwek13/MorpheFlow" --out-notes "${outNotes}" --out-title "${outTitle}"`;
   execSync(cmd, { encoding: 'utf8' });
 
   const title = fs.readFileSync(outTitle, 'utf8').trim();

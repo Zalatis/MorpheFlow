@@ -68,6 +68,38 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# Shared by version probes and downloads, including ABI retries in this process.
+_provider_until = {}
+
+
+def provider_paused(provider):
+    return time.monotonic() < _provider_until.get(provider, 0)
+
+
+def _pause_provider(provider, reason):
+    if not provider_paused(provider):
+        _provider_until[provider] = time.monotonic() + 300
+        logger.warning("%s: %s. Pausing for 5 minutes and trying other sources.", provider, reason)
+
+
+def play_rate_limited(result):
+    if result.returncode == 0:
+        return False
+    message = str(result.stderr or "").lower()
+    if result.returncode == 5 or "http 429" in message or "rate limit" in message or "rate-limit" in message:
+        _pause_provider("google_play", "token request rate limited")
+        return True
+    return False
+
+
+def apkcombo_blocked(exc):
+    status = getattr(exc, "code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if status in (403, 429):
+        _pause_provider("apkcombo", f"HTTP {status}")
+        return True
+    return False
+
+
 APKPURE_API = "https://api.pureapk.com/m/v3/cms/app_version"
 APKCOMBO_BASE = "https://apkcombo.com"
 
@@ -427,7 +459,7 @@ def enrich_morphe_catalog(data: dict) -> dict:
     return data
 
 
-def get_morphe_catalog(force_refresh: bool = False, max_age_hours: int = 24) -> dict:
+def get_morphe_catalog(force_refresh: bool = False, max_age_hours: int = 24, *, require_fresh: bool = False) -> dict:
     """
     Load Morphe bundles catalog from persistent state file or remote source.
     Caches the parsed catalog in memory and stores it in tools/automorph-data/state/morphe_catalog.json.
@@ -458,7 +490,8 @@ def get_morphe_catalog(force_refresh: bool = False, max_age_hours: int = 24) -> 
         resp = requests.get(MORPHE_CATALOG_URL, headers=HEADERS_BROWSER, timeout=15)
         if resp.status_code == 200:
             data = resp.json()
-            if isinstance(data, dict) and "store" in data:
+            if (isinstance(data, dict) and isinstance(data.get("store"), dict)
+                    and isinstance(data.get("bundles"), list) and data["bundles"]):
                 data = enrich_morphe_catalog(data)
                 try:
                     temp_file = catalog_file.with_suffix(".tmp")
@@ -466,6 +499,8 @@ def get_morphe_catalog(force_refresh: bool = False, max_age_hours: int = 24) -> 
                         json.dump(data, f)
                     temp_file.replace(catalog_file)
                 except Exception as we:
+                    if require_fresh:
+                        raise
                     log("MorpheCatalog", f"Failed saving catalog to disk: {we}")
                 _MORPHE_CATALOG_CACHE = data
                 _MORPHE_CATALOG_LOADED_AT = now
@@ -473,6 +508,9 @@ def get_morphe_catalog(force_refresh: bool = False, max_age_hours: int = 24) -> 
                 return _MORPHE_CATALOG_CACHE
     except Exception as e:
         log("MorpheCatalog", f"Failed to refresh catalog from remote: {e}")
+
+    if require_fresh:
+        raise RuntimeError("Community catalog unavailable")
 
     # Fallback to existing disk cache if remote fetch failed
     if catalog_file.is_file():
@@ -618,7 +656,7 @@ def get_apkcombo_variant_info(
     html = fetch_html(version_page_url)
     soup = BeautifulSoup(html, "html.parser")
 
-    variant_elements = soup.select("a.variant")
+    variant_elements = soup.select("a.variant, a[href^='/r2?'], a[href^='/d?']")
 
     # If no variants in static HTML, check for APKCombo's dynamic AJAX /dl endpoint
     if not variant_elements and slug:
@@ -635,7 +673,7 @@ def get_apkcombo_variant_info(
                 )
                 if resp.status_code == 200:
                     ajax_soup = BeautifulSoup(resp.text, "html.parser")
-                    ajax_variants = ajax_soup.select("a.variant")
+                    ajax_variants = ajax_soup.select("a.variant, a[href^='/r2?'], a[href^='/d?']")
                     if ajax_variants:
                         soup = ajax_soup
                         variant_elements = ajax_variants
@@ -662,7 +700,7 @@ def get_apkcombo_variant_info(
                     candidate_page_url = f"https://apkcombo.com{href}" if href.startswith("/") else href
                     cand_html = fetch_html(candidate_page_url)
                     cand_soup = BeautifulSoup(cand_html, "html.parser")
-                    cand_variants = cand_soup.select("a.variant")
+                    cand_variants = cand_soup.select("a.variant, a[href^='/r2?'], a[href^='/d?']")
                     if not cand_variants:
                         m_cxid = re.search(r'xid\s*=\s*["\']([^"\']+)["\']', cand_html)
                         if m_cxid:
@@ -675,7 +713,7 @@ def get_apkcombo_variant_info(
                             )
                             if c_resp.status_code == 200:
                                 cand_ajax_soup = BeautifulSoup(c_resp.text, "html.parser")
-                                cand_variants = cand_ajax_soup.select("a.variant")
+                                cand_variants = cand_ajax_soup.select("a.variant, a[href^='/r2?'], a[href^='/d?']")
                                 if cand_variants:
                                     soup = cand_ajax_soup
                                     variant_elements = cand_variants
@@ -741,7 +779,12 @@ def get_apkcombo_variant_info(
         if href.startswith("/"):
             href = APKCOMBO_BASE + href
 
-        dl_url = href_parse(href)
+        try:
+            dl_url = href_parse(urllib.parse.urljoin(APKCOMBO_BASE, href))
+            if urlparse(dl_url).scheme != "https" or not urlparse(dl_url).hostname:
+                continue
+        except ValueError:
+            continue
 
         candidates.append({
             "version_name": normalise_version(version_name) or clean_ver,
@@ -771,7 +814,10 @@ def get_apkcombo_variant_info(
 def href_parse(url: str) -> str:
     parsed_url = urlparse(url)
 
-    if parsed_url.path not in ("/r2", "/d"):
+    if parsed_url.path.rstrip("/") not in ("/r2", "/d"):
+        if (parsed_url.scheme == "https" and (parsed_url.hostname or "").endswith(".apkcombo.com")
+                and parsed_url.path.lower().endswith((".apk", ".xapk"))):
+            return url
         raise ValueError(
             f"APKCombo URL is not a supported download URL: {parsed_url.path}"
         )
@@ -782,11 +828,11 @@ def href_parse(url: str) -> str:
             f"APKCombo {parsed_url.path} URL is missing the 'u' parameter"
         )
 
-    if parsed_url.path == "/r2":
+    if parsed_url.path.rstrip("/") == "/r2":
         return u
 
     try:
-        return base64.b64decode(u).decode("utf-8")
+        return base64.urlsafe_b64decode(u.replace(" ", "+") + "=" * (-len(u) % 4)).decode("utf-8")
     except Exception as e:
         raise ValueError(
             "APKCombo /d URL contains an invalid base64 'u' parameter"
@@ -1024,7 +1070,11 @@ def query_apkpure_api(
 
             entries = extract_versions(resp.content, norm_arch)
             for e in entries:
-                sig = (e["version_name"], e.get("version_code"))
+                if e["package_name"] != package_name:
+                    continue
+                # Multiple ABI splits may share both version name and code.
+                asset = (e.get("sha1") or e.get("download_link")) if e.get("download_link") else None
+                sig = (e["version_name"], e.get("version_code"), asset)
                 if sig not in seen_sigs:
                     seen_sigs.add(sig)
                     all_entries.append(e)
@@ -1048,11 +1098,19 @@ def query_apkpure_api(
 
     matched = _match_apkpure_entry(all_entries, target_version)
 
+    variants = []
+    if matched:
+        variants = [matched] + [
+            entry for entry in all_entries
+            if entry is not matched and entry["version_name"] == matched["version_name"]
+        ]
+
     return {
         "package_name": package_name,
         "arch": norm_arch,
         "available_versions": available_versions,
         "matched_version": matched,
+        "variants": variants,
     }
 
 
@@ -1144,14 +1202,18 @@ class UptodownClient:
             res_json = r.json()
             download_url = res_json.get("data", {}).get("downloadURL")
             if not download_url:
-                raise RuntimeError(f"Uptodown eapi did not return downloadURL: {res_json}")
+                raise RuntimeError("Uptodown response did not contain a download URL")
             return download_url
         raise RuntimeError(f"Failed to resolve Uptodown download URL for app {app_id} / file {file_id}")
 
 
 def extract_uptodown_package_name(soup: BeautifulSoup) -> str | None:
     """Extract verified Android package name from Uptodown technical information table."""
-    for row in soup.select("#technical-information tr"):
+    for el in soup.select("[data-package-name], [data-package]"):
+        value = el.get("data-package-name") or el.get("data-package")
+        if value and re.fullmatch(r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+", value):
+            return value
+    for row in soup.select("#technical-information tr, .technical-information tr, table.info tr"):
         cells = [c.text.strip() for c in row.find_all(["th", "td"]) if c.text.strip()]
         if len(cells) >= 2 and cells[0].lower() == "package name":
             return cells[1]
@@ -1181,6 +1243,7 @@ def get_uptodown_app_url(package_name: str) -> str | None:
     search_queries.append(package_name.replace(".", " "))
 
     # Priority 2: Fallback to Friendly App Title
+    package_candidates = len(candidates)
     app_title = resolve_app_title(package_name)
     if app_title:
         # Split title by common delimiters: e.g. "Water Tracker - Hydro Coach", "Ninja VPN: Fast & Secure"
@@ -1222,7 +1285,11 @@ def get_uptodown_app_url(package_name: str) -> str | None:
             search_queries.append(combo_slug)
 
     # 1. Direct candidate URL probing with verified package name check
-    for url in dict.fromkeys(candidates):
+    # Bound speculative lookups. Test both canonical and English application hosts.
+    # Reserve room for the store title even for long Java package IDs.
+    urls = list(dict.fromkeys(candidates[:3] + candidates[package_candidates:] + candidates[3:package_candidates]))[:6]
+    urls += [url.replace(".en.uptodown.com/", ".uptodown.com/") for url in urls]
+    for url in dict.fromkeys(urls):
         try:
             r = requests.get(url, headers=HEADERS_BROWSER, timeout=5)
             if r.status_code == 200:
@@ -1234,7 +1301,7 @@ def get_uptodown_app_url(package_name: str) -> str | None:
             pass
 
     # 2. Search endpoint fallback (querying package-first candidates)
-    for q in dict.fromkeys(search_queries):
+    for q in list(dict.fromkeys([package_name, *search_queries]))[:4]:
         if not q or len(q) < 3:
             continue
         try:
@@ -1248,9 +1315,9 @@ def get_uptodown_app_url(package_name: str) -> str | None:
             )
             if res.status_code == 200:
                 apps = res.json().get("data", {}).get("apps", [])
-                for app in apps:
+                for app in apps[:5]:
                     app_url = app.get("url")
-                    if not app_url:
+                    if not app_url or not (urlparse(app_url).hostname or "").endswith(".uptodown.com"):
                         continue
                     if ".en.uptodown.com" not in app_url:
                         app_url = re.sub(r"https?://([^/]+)\.uptodown\.com", r"https://\1.en.uptodown.com", app_url)
@@ -1316,7 +1383,7 @@ def query_uptodown(
 
         soup = BeautifulSoup(page_html, "html.parser")
 
-        btn = soup.select_one("#detail-download-button")
+        btn = soup.select_one("#detail-download-button, [data-app-id][data-file-id]")
         app_name_el = soup.select_one("#detail-app-name")
 
         app_id = None
@@ -1344,7 +1411,10 @@ def query_uptodown(
 
                 # 1. Inspect static /versions page directly without heavy retry loops
                 try:
-                    ver_resp = session.get(f"{app_url.rstrip('/')}/versions", headers=HEADERS_BROWSER, timeout=6)
+                    for base in dict.fromkeys([base_app_url, app_url.rstrip("/")]):
+                        ver_resp = session.get(f"{base}/versions", headers=HEADERS_BROWSER, timeout=6)
+                        if ver_resp.status_code == 200 and any(k in ver_resp.text for k in ("data-version-id", "data-file-id")):
+                            break
                     if ver_resp.status_code == 200:
                         ver_soup = BeautifulSoup(ver_resp.text, "html.parser")
                         if not app_id:
@@ -1353,7 +1423,7 @@ def query_uptodown(
                                 app_id = v_app_el.get("data-code")
 
                         for row in ver_soup.select("#versions-items-list div[data-version-id], section.versions div[data-version-id], div[data-version-id], div[data-file-id]"):
-                            v_span = row.select_one("span.version")
+                            v_span = row.select_one(".version, .version-name")
                             if v_span:
                                 v_text = v_span.get_text(strip=True)
                                 if is_version_compatible(v_text, op, target_tuple, clean_ver):
@@ -1395,13 +1465,21 @@ def query_uptodown(
 
                             for p in sorted(batch_results.keys()):
                                 res = batch_results[p]
-                                if not res or not res.get("success") or not res.get("data"):
+                                rows = res.get("data", []) if isinstance(res, dict) else res
+                                if isinstance(rows, dict):
+                                    rows = rows.get("versions", [])
+                                if not rows or not isinstance(rows, list):
                                     stop_paging = True
                                     continue
-                                for item in res["data"]:
-                                    v_text = item.get("version")
+                                for item in rows:
+                                    v_text = item.get("version") or item.get("versionName")
                                     if v_text and is_version_compatible(v_text, op, target_tuple, clean_ver):
-                                        target_file_id = str(item.get("fileID") or item.get("versionURL", {}).get("versionID"))
+                                        version_url = item.get("versionURL")
+                                        ident = item.get("fileID") or item.get("fileId") or (
+                                            version_url.get("versionID") if isinstance(version_url, dict) else None)
+                                        if not ident:
+                                            continue
+                                        target_file_id = str(ident)
                                         break
                                 if target_file_id:
                                     break
@@ -2090,7 +2168,7 @@ def _probe_uptodown_latest(package_name: str, arch: str, allow_betas: bool, time
             return None
         soup = BeautifulSoup(page_html, "html.parser")
 
-        btn = soup.select_one("#detail-download-button")
+        btn = soup.select_one("#detail-download-button, [data-app-id][data-file-id]")
         app_name_el = soup.select_one("#detail-app-name")
 
         app_id = (btn.get("data-app-id") if btn else None) or (app_name_el.get("data-code") if app_name_el else None)
@@ -2123,6 +2201,8 @@ def _probe_uptodown_latest(package_name: str, arch: str, allow_betas: bool, time
 
 
 def _probe_apkcombo_latest(package_name: str, arch: str, allow_betas: bool, timeout: int) -> dict | None:
+    if provider_paused("apkcombo"):
+        return None
     try:
         slug = get_apkcombo_slug(package_name)
         if not slug:
@@ -2148,6 +2228,8 @@ def _probe_apkcombo_latest(package_name: str, arch: str, allow_betas: bool, time
             "raw_version": raw_ver,
         }
     except Exception as e:
+        if apkcombo_blocked(e):
+            return None
         log("APKCombo", f"Latest version probe failed for {package_name}: {e}")
         return None
 
@@ -2217,6 +2299,8 @@ def _probe_aptoide_latest(package_name: str, arch: str, allow_betas: bool, timeo
 
 
 def _probe_google_play_latest(package_name: str, arch: str, allow_betas: bool, timeout: int) -> dict | None:
+    if provider_paused("google_play"):
+        return None
     try:
         goopdl_bin = "goopdl"
         venv_bin = Path(sys.executable).parent / "goopdl"
@@ -2231,6 +2315,7 @@ def _probe_google_play_latest(package_name: str, arch: str, allow_betas: bool, t
 
         goopdl_arch = {
             "arm64-v8a": "arm64",
+            "universal": "arm64",
             "armeabi-v7a": "armv7",
             "arm-v7a": "armv7",
             "x86": "x86",
@@ -2248,8 +2333,7 @@ def _probe_google_play_latest(package_name: str, arch: str, allow_betas: bool, t
             return {"error": "timeout"}
 
         if res.returncode != 0:
-            err_msg = (res.stderr or "").strip()
-            if "rate-limiting" in err_msg.lower() or "rate limit" in err_msg.lower():
+            if play_rate_limited(res):
                 return {"error": "rate limited"}
             return {"error": f"latest exit {res.returncode}"}
 
@@ -2279,7 +2363,7 @@ def _probe_google_play_latest(package_name: str, arch: str, allow_betas: bool, t
                     data = json.loads(insp_res.stdout)
                     cand_arch = data.get("architecture") or "universal"
                     cand_archs = parse_architecture(cand_arch) if cand_arch else ["universal"]
-                    if data.get("package") == package_name and match_architecture_tier(cand_archs, norm_arch):
+                    if data.get("package") == package_name and (norm_arch == "universal" or match_architecture_tier(cand_archs, norm_arch)):
                         return {
                             "source": "google_play",
                             "version": clean_ver,
@@ -2290,7 +2374,7 @@ def _probe_google_play_latest(package_name: str, arch: str, allow_betas: bool, t
                         return {"error": f"arch mismatch ({cand_arch})"}
                 except Exception as e:
                     return {"error": f"json parse error: {e}"}
-            elif insp_res.returncode == 5:
+            elif play_rate_limited(insp_res):
                 # Rate-limited on delivery inspection, but version and code confirmed from Google Play
                 return {
                     "source": "google_play",
@@ -2392,6 +2476,21 @@ def get_latest_version(
         except Exception as e:
             log("GitHub", f"Custom sources lookup failed for {package_name}: {e}")
 
+    # Prefer the Play release before comparing third-party mirrors.
+    config = check_sources_yaml(package_name, "latest", sources_file) if sources_file else {}
+    preferred = (config or {}).get(package_name, {}).get("type", "auto")
+    probes = {"google_play": _probe_google_play_latest, "apkpure": _probe_apkpure_latest,
+              "apkcombo": _probe_apkcombo_latest, "uptodown": _probe_uptodown_latest,
+              "aptoide": _probe_aptoide_latest}
+    first = preferred if preferred in probes else "google_play"
+    try:
+        candidate = probes[first](package_name, arch, allow_betas, max(timeout, 25))
+        if candidate and candidate.get("version"):
+            return dict(candidate, package_name=package_name, arch=arch, winning_source=first,
+                        sources_checked={first: candidate["version"]})
+    except Exception as exc:
+        logger.info("First provider %s failed (%s)", first, type(exc).__name__)
+
     # Step 2: Concurrent Multi-Source Probing
     logger.info(f" ├── Probing sources for latest {package_name} ({arch})...")
     candidates: list[dict] = []
@@ -2399,11 +2498,8 @@ def get_latest_version(
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
         future_to_source = {
-            executor.submit(_probe_uptodown_latest, package_name, arch, allow_betas, timeout): "uptodown",
-            executor.submit(_probe_apkcombo_latest, package_name, arch, allow_betas, timeout): "apkcombo",
-            executor.submit(_probe_apkpure_latest, package_name, arch, allow_betas, timeout): "apkpure",
-            executor.submit(_probe_aptoide_latest, package_name, arch, allow_betas, timeout): "aptoide",
-            executor.submit(_probe_google_play_latest, package_name, arch, allow_betas, max(timeout, 25)): "google_play",
+            executor.submit(probe, package_name, arch, allow_betas, timeout): name
+            for name, probe in probes.items() if name != first
         }
         for future in concurrent.futures.as_completed(future_to_source):
             src_name = future_to_source[future]
@@ -2510,7 +2606,7 @@ def process_package(
     apkmirror_version_code = None
     error_msg = None
 
-    if static_sources:
+    if static_sources and static_sources[package_name].get("repo"):
         pkg_conf = static_sources[package_name]
         repo = pkg_conf.get("repo")
         pattern = pkg_conf.get("asset_pattern", r"\.apk$")

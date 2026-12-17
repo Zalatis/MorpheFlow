@@ -460,18 +460,25 @@ class PipelineRunner:
 
     def get_last_run_logs(self) -> dict[str, Any]:
         """Returns the full log lines and execution summary for the last or currently active run."""
-        run_info = self.get_last_run_info()
-
         # If currently running, fetch from active ring buffer
         if self.is_running:
             lines = [item.get("line") for item in list(self.ring_buffer) if item.get("line") is not None]
+            active = {
+                "run_id": self.active_run_id,
+                "source": self.active_source,
+                "package": self.active_package,
+                "started_at": self.start_time,
+                "status": "running",
+            }
             return {
                 "is_running": True,
                 "run_id": self.active_run_id,
-                "run_info": run_info,
+                "active_run": active,
+                "run_info": active,
                 "lines": lines,
             }
 
+        run_info = self.get_last_run_info()
         # If not running, check in-memory ring buffer first
         if self.ring_buffer:
             lines = [item.get("line") for item in list(self.ring_buffer) if item.get("line") is not None]

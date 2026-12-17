@@ -119,8 +119,8 @@ export class StorageService {
     const existingSys = await this.getConfig('system');
     if (!existingSys) {
       const defaultSys: SystemSettings = {
-        architecture: 'arm64-v8a',
-        striplibs: true,
+        architecture: 'universal',
+        striplibs: false,
         low_spec_mode: true,
         schedule_time: '03:00',
         run_on_startup: false,

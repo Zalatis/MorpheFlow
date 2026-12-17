@@ -1,9 +1,11 @@
 import subprocess
+import tempfile
+import time
+from urllib.parse import urlparse
 import apkpure_fetcher
 import json
 import shutil
 import requests
-import filecmp
 import re
 import os
 from pathlib import Path
@@ -12,6 +14,102 @@ from pyaxmlparser import APK
 import logging
 
 logger = logging.getLogger(__name__)
+
+# ISO 639-1 plus common Android locales for incomplete or newer Play metadata.
+FALLBACK = """fr fr-FR en en-US de es it pt pt-BR zh-CN zh-TW zh-HK
+aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce ch co cr cs cu cv cy
+da dv dz ee el eo et eu fa ff fi fj fo fy ga gd gl gn gu gv ha he hi ho hr ht hu hy hz
+ia id ie ig ii ik in io is iu iw ja ji jv ka kg ki kj kk kl km kn ko kr ks ku kv kw ky
+la lb lg li ln lo lt lu lv mg mh mi mk ml mn mr ms mt my na nb nd ne ng nl nn no nr nv ny
+oc oj om or os pa pi pl ps qu rm rn ro ru rw sa sc sd se sg si sk sl sm sn so sq sr ss st su sv sw
+ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz ve vi vo wa wo xh yi yo za zh zu
+fil es-419 pt-PT sr-Latn zh-Hans zh-Hant yue kok mai mni sat ckb bho doi mai haw""".split()
+
+
+def languages(args):
+    opts = []
+    for option in ("--arch", "--dispenser"):
+        if option in args:
+            i = args.index(option)
+            opts.extend(args[i:i+2])
+    try:
+        result = subprocess.run(["goopdl", "list-splits", args[1], *opts],
+                                capture_output=True, text=True, timeout=35,
+                                env=dict(os.environ, NO_COLOR="1", COLUMNS="250"))
+        apkpure_fetcher.play_rate_limited(result)
+        output = result.stdout if result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        output = ""
+    found = re.findall(r"config\.([a-z]{2,3}(?:[-_](?:r?[A-Z]{2}|[A-Z][a-z]{3}|[0-9]{3}))?)(?![\w-])", output)
+    tags = [s.replace("_", "-").replace("-r", "-") for s in found]
+    return ",".join(dict.fromkeys(["fr", "en", *tags, *FALLBACK]))
+
+
+def candidates(pkg, version, arch, sources_file, config):
+    """Resolve on demand. A working Play delivery never contacts a mirror."""
+    f = apkpure_fetcher
+    selected = config.get("type") or ("github" if config.get("repo") else "auto")
+    order = [selected, "google_play", "apkpure", "apkcombo", "uptodown", "aptoide", "apkmirror"]
+    used_codes = set()
+    used_links = set()
+
+    def deliveries(source, code, link):
+        if link in used_links:
+            link = None
+        if link:
+            used_links.add(link)
+        if link and source == selected:
+            yield source, link, []
+        code = str(code or "")
+        if code.isdigit() and int(code) > 0 and code not in used_codes and not f.provider_paused("google_play"):
+            used_codes.add(code)
+            yield "gplay", None, [code]
+        if link and source != selected:
+            yield source, link, []
+
+    for source in dict.fromkeys(order):
+        if source == "auto" or f.provider_paused(source):
+            continue
+        try:
+            code = link = None
+            if source == "google_play":
+                yield "gplay", None, []
+                continue
+            if source == "github":
+                link, _ = f.make_github_dl_link(pkg, version, config.get("repo"),
+                                                config.get("asset_pattern") or r"\.apk$", arch,
+                                                sources_file, pkg_conf=config)
+                source = "GitHub"
+            elif source == "direct":
+                link = config.get("url")
+            elif source == "apkpure":
+                result = f.query_apkpure_api(pkg, arch, version)
+                matches = result.get("variants") or [result.get("matched_version") or {}]
+                for match in matches:
+                    yield from deliveries(source, match.get("version_code"), match.get("download_link"))
+                continue
+            elif source == "apkcombo":
+                slug = f.get_apkcombo_slug(pkg)
+                page = f.get_apkcombo_version_page_url(slug, pkg, version)
+                match = f.get_apkcombo_variant_info(page, pkg, version, arch, slug)
+                code, link = match.get("version_code"), match.get("download_url")
+            elif source == "uptodown":
+                link, error = f.query_uptodown(pkg, version, arch)
+                if error:
+                    logger.info("Uptodown: %s", error)
+            elif source == "aptoide":
+                code, link, _ = f.query_aptoide(pkg, version, arch)
+            elif source == "apkmirror":
+                # This provider only supplies version codes for Play delivery.
+                if f.provider_paused("google_play"):
+                    continue
+                code = f.get_apkmirror_version_code(pkg, version, arch, config.get("apkmirror_url"))
+            yield from deliveries(source, code, link)
+        except Exception as exc:
+            if source == "apkcombo" and f.apkcombo_blocked(exc):
+                continue
+            logger.warning("%s lookup failed (%s)", source, type(exc).__name__)
+
 
 class Downloader:
     def __init__(self, org_path: Path, architecture: str, project_root: Path) -> None:
@@ -75,8 +173,11 @@ class Downloader:
             except Exception as e:
                 logger.warning(f" └── [!] Error checking custom base_apk_url in config: {e}")
 
+        overrides = apkpure_fetcher.check_sources_yaml(package_name, target_version, self.sources_file)
+        if overrides and overrides[package_name].get("type"):
+            custom_base_url = None
         if custom_base_url:
-            logger.info(f" └── [*] Downloading custom base APK from {custom_base_url}...")
+            logger.info(" └── [*] Downloading custom base APK...")
             dest_apk = outer_dir / f"{package_name}.apk"
             downloaded = False
             if "github.com" in custom_base_url and "/releases/download/" in custom_base_url:
@@ -123,32 +224,48 @@ class Downloader:
                 logger.info(f" └── [✓] Custom base APK ready: {dest_apk.name} ({dest_apk.stat().st_size} bytes, v{detected_ver})")
                 return {"package_name": package_name, "version_name": target_version or detected_ver or "custom", "arch": self.architecture, 'patch_attempt': 0}, "custom_base_apk_downloaded"
 
-        result = apkpure_fetcher.process_package(package_name, target_version, self.architecture, self.sources_file)
-        patch_list, reason = self.download_package(result, outer_dir, split_dir)
-        if not patch_list and not custom_base_url:
-            logger.warning(f" └── [!] Base APK could not be scraped for {package_name}. Please provide a custom base APK via AutoMorph dashboard.")
-        return patch_list, reason
+        preference = (overrides or {}).get(package_name) or {}
+        reason = "no_source"
+        for source, link, codes in candidates(package_name, target_version, self.architecture,
+                                               self.sources_file, preference):
+            # Never let an invalid archive from one provider shadow the next provider.
+            try:
+                with tempfile.TemporaryDirectory(dir=outer_dir) as work:
+                    folder = Path(work)
+                    ok, reason = self.try_source(source, package_name, link, folder, target_version,
+                                                 self.architecture, folder / package_name, codes)
+                    if ok:
+                        archive = next(folder.glob("*.*apk"))
+                        archive.replace(outer_dir / archive.name)
+                        return {"package_name": package_name, "version_name": target_version,
+                                "arch": self.architecture, "patch_attempt": 0}, "success"
+                    if reason == "no_libs":
+                        logger.info("%s: incompatible with %s, checking other variants", source, self.architecture)
+                        if self.architecture == "universal" and hasattr(self, "variant_cache"):
+                            self._reserve_arm_variant(folder, package_name, target_version)
+            except Exception as exc:
+                reason = type(exc).__name__
+                logger.warning("Download from %s failed (%s)", source, reason)
+        return None, str(reason or "No compatible download")
 
-    def download_package(self, result: dict, outer_dir: Path, split_dir: Path) -> tuple[dict | None, str | None]: 
-        success, reason = False, None
-        package_name, version_name, version_code, arch, sources, apkmirror_versioncode, apkmirror_url = result['package_name'], result['versionname'], result['versioncode'], result['arch'], result['sources'], result['apkmirror_versioncode'], result['apkmirror_url']
-        version_codes = [v for v in [version_code, apkmirror_versioncode] if v is not None]
+    def _reserve_arm_variant(self, folder, package, version):
+        """Reuse only verified downloads during this build's separate ARM attempts."""
+        from architecture import ARM, compatible
 
-        for source, link in sources.items():
-            if source != "gplay" and not link:
-                logger.warning(f" └── [!] No {source} download URL provided for {package_name}")
+        archive = next(folder.glob("*.*apk"), None)
+        if not archive:
+            return
+        for abi in ARM:
+            dest = self.variant_cache / version / abi
+            if dest.exists() or not compatible(archive, abi):
                 continue
-
-            success, reason = self.try_source(source, package_name, link, outer_dir, version_name, arch, split_dir, version_codes)
-            
-            if success:
-                logger.info(" └── [✓] Ready to patch.")
-                patch_details = {"package_name": package_name, "version_name": version_name, "arch": arch, 'patch_attempt': 0}
-                return patch_details, reason
-
-        logger.warning(f" └── [!] Giving up on {package_name}: {reason}")
-        
-        return None, reason
+            check = self.check_xapk_version if archive.suffix == ".xapk" else self.apk_version
+            valid, _ = check(archive, version, package)
+            if valid:
+                dest.mkdir(parents=True)
+                archive.replace(dest / archive.name)
+                logger.info("Reserved verified %s v%s for %s fallback", package, version, abi)
+                return
 
     def try_source(self, dl_source: str, package_name: str, link: str | None, outer_dir: Path, version_name: str, arch: str, split_dir: Path, version_codes: list) -> tuple[bool, str | None]:
         if not dl_source:
@@ -197,7 +314,9 @@ class Downloader:
 #################################
 
     def gplay_dl(self, package_name: str, arch: str, version_codes: list, version_name: str, outer_dir: Path, split_dir: Path) -> tuple[bool, str | None]:
-        goopdl_arch = {"arm64-v8a": "arm64", "armeabi-v7a": "armv7", "arm-v7a": "armv7", "x86": "x86", "x86_64": "x86_64",}
+        if apkpure_fetcher.provider_paused("google_play"):
+            return False, "rate limited"
+        goopdl_arch = {"universal": "arm64", "arm64-v8a": "arm64", "armeabi-v7a": "armv7", "arm-v7a": "armv7", "x86": "x86", "x86_64": "x86_64",}
         
         if arch not in goopdl_arch:
             logger.error(f" └── [!] Unsupported architecture: {arch}")
@@ -213,12 +332,7 @@ class Downloader:
         if found and vn == version_name:
             result, reason = self.goopdl(package_name, arch, vc, outer_dir, split_dir)
             
-            if result:
-                return result, "success"
-
-            else:
-                logger.error(" └── [✗] goopdl failed.")
-                return False, reason
+            return result, "success" if result else reason
 
         else:
             return False, vc
@@ -236,7 +350,7 @@ class Downloader:
                         logger.info(" │    ├── Inspecting latest version...")
                         cmd = ["goopdl", "inspect-delivery", package_name, "--arch", arch, "--json"]
                         
-                    result = subprocess.run(cmd, text=True, capture_output=True)
+                    result = subprocess.run(cmd, text=True, capture_output=True, timeout=45)
 
                     if result.returncode in (130, 143, -2, -15, -9) or result.returncode < 0:
                         logger.critical("\n │    └── [!] Inspection cancelled by user.")
@@ -244,8 +358,7 @@ class Downloader:
                     if result.returncode == 4:
                         logger.info(" │    │   not available, skipping")
                         continue
-                    if result.returncode == 5: 
-                        logger.warning(f" │    └── [!] Google Play rate limited: {result.stderr.strip()}")
+                    if apkpure_fetcher.play_rate_limited(result):
                         return False, "rate limited", None
                     if result.returncode != 0:
                         logger.error(f" │    └── [!] goopdl failed (exit {result.returncode}): {result.stderr.strip()}")
@@ -257,7 +370,8 @@ class Downloader:
                         logger.error(f" │    └── [!] Could not parse goopdl output: {result.stdout!r}")
                         return False, "json error", None
 
-                    if found['package'] == package_name and found['architecture'] == arch:
+                    if (found.get("package") == package_name and found.get("architecture") == arch
+                            and (found.get("version", {}).get("name") or version_name) == version_name):
                             logger.info(" │    └── [✓] Found package matches name, version and arch...")
                             return True, found['version']['code'], version_name
                 
@@ -275,10 +389,13 @@ class Downloader:
     def goopdl_latest(self, package_name: str, arch: str) -> tuple[bool, str | None, str | None]:
         logger.info(" ├── Inspecting latest Google Play package...")
 
-        cmd = ["goopdl", "latest", package_name, "--arch", arch]
+        cmd = ["goopdl", "latest", package_name, "--arch", arch, "--stable", "1"]
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+            if apkpure_fetcher.play_rate_limited(result):
+                return False, "rate limited", None
+            result.stdout = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", result.stdout)
             match = re.search(r"Latest:\s*(\S+)\s*\((\d+)\)", result.stdout)
             if match:
                 versionname = match.group(1)
@@ -297,7 +414,10 @@ class Downloader:
         cmd = ["goopdl", "download", package_name, "--output", str(split_dir), "--arch", arch, "--version", str(versioncode), "--splits"]
 
         try:
-            result = subprocess.run(cmd, check=True, text=True, capture_output=True)
+            cmd += ["--locale", languages(cmd[1:])]
+            if apkpure_fetcher.provider_paused("google_play"):
+                return False, "rate limited"
+            subprocess.run(cmd, check=True, text=True, capture_output=True, timeout=300)
             
             has_split = split_dir.is_dir() and any(split_dir.glob("*.apk"))
             no_split = any(outer_dir.glob("*.apk"))
@@ -319,6 +439,8 @@ class Downloader:
                 if e.returncode in (130, 143, -2, -15, -9) or e.returncode < 0:
                     logger.critical("\n └── [!] Download cancelled by user.")
                     raise KeyboardInterrupt("Download interrupted by user")
+                if apkpure_fetcher.play_rate_limited(e):
+                    return False, "rate limited"
                 error_msg = e.stderr.strip() if e.stderr else "Unknown CLI error"
                 logger.error(f" └── [!] goopdl failed (exit code {e.returncode}): {error_msg}")
                 return False, error_msg
@@ -332,6 +454,8 @@ class Downloader:
 
         outer_dir.mkdir(parents=True, exist_ok=True)
 
+        if not url or urlparse(url).scheme != "https":
+            return False, "invalid_url"
         if source == "apkpure":
             is_xapk = "/XAPK/" in url
             dest_file = (
@@ -346,7 +470,7 @@ class Downloader:
                     "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
                 ),
                 "Accept-Language": "en-US,en;q=0.5",
-                "Accept-Encoding": "gzip, deflate, br",
+                "Accept-Encoding": "gzip, deflate",
                 "Referer": "https://apkpure.com/",
                 "Connection": "keep-alive",
             }
@@ -363,7 +487,7 @@ class Downloader:
             dest_file = outer_dir / f"{package_name}.apk"
             headers = {"User-Agent": "MorpheDownloader"}
             token = os.getenv("GITHUB_TOKEN")
-            if token:
+            if token and urlparse(url).hostname in ("github.com", "api.github.com"):
                 headers["Authorization"] = f"Bearer {token}"
 
         elif source =="uptodown":
@@ -373,21 +497,53 @@ class Downloader:
                 "Accept": "*/*",
             }
 
+        else:
+            dest_file = outer_dir / f"{package_name}.apk"
+            headers = {"Accept": "application/octet-stream"}
+
         temp_file = dest_file.with_suffix(".tmp")
 
         try:
-            logger.info(f" └── Downloading {dest_file.name} from {source}...")
-            with requests.get(url, headers=headers, stream=True, timeout=60, allow_redirects=True) as r:
-                r.raise_for_status()
-                with open(temp_file, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=chunk_size):
-                        if chunk:
-                            f.write(chunk)
-            temp_file.replace(dest_file)
+            logger.info(" └── Downloading %s from %s...", package_name, source)
+            for attempt in range(2):
+                try:
+                    with requests.get(url, headers=headers, stream=True, timeout=(15, 90),
+                                      allow_redirects=source != "direct") as r:
+                        r.raise_for_status()
+                        if r.is_redirect:
+                            return False, "unexpected_redirect"
+                        with temp_file.open("wb") as stream:
+                            for chunk in r.iter_content(chunk_size=chunk_size):
+                                if chunk:
+                                    stream.write(chunk)
+                    break
+                except requests.exceptions.SSLError:
+                    raise
+                except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
+                    if source != "uptodown" or attempt:
+                        raise
+                    # Signed links can expire between requests. Restart from byte zero.
+                    temp_file.unlink(missing_ok=True)
+                    logger.warning("Uptodown transfer interrupted (%s). Retrying once.", type(exc).__name__)
+                    time.sleep(2)
+                    fresh, _ = apkpure_fetcher.query_uptodown(package_name, version_name, self.architecture)
+                    if fresh and urlparse(fresh).scheme == "https":
+                        url = fresh
+            with ZipFile(temp_file) as archive:
+                files = archive.namelist()
+                if "AndroidManifest.xml" in files:
+                    suffix = ".apk"
+                elif any(name.endswith(".apk") for name in files):
+                    suffix = ".xapk"
+                else:
+                    raise BadZipFile("Missing Android manifest or APK splits")
+            temp_file.replace(dest_file.with_suffix(suffix))
             return True, "success"
         
         except Exception as e:
-            error_msg = str(e)
+            error_msg = type(e).__name__
+            if isinstance(e, requests.HTTPError) and e.response is not None:
+                error_msg = f"HTTP {e.response.status_code}"
             logger.error(f" └── [!] {source} download failed: {error_msg}")
 
             if temp_file.exists():
@@ -458,42 +614,8 @@ class Downloader:
             return False, "bad_zip"
 
     def check_xapk_arch(self, xapk: Path, arch: str) -> tuple[bool, str | None]:
-        normalised_arch = arch.replace('-', '_')
-        inner_arch = arch.replace('_', '-') if "x86_64" not in arch else "x86_64"
-
-        try:
-            with ZipFile(xapk, "r") as outer_xapk:
-                inner_files = outer_xapk.namelist()
-                candidates = [
-                                name for name in inner_files
-                                if name.endswith(f"config.{normalised_arch}.apk")
-                                or name.endswith(f"{normalised_arch}.apk")
-                                or (name.endswith(".apk") and "config" not in name)
-                            ]
-
-
-                for apk_name in candidates:
-                    apk_bytes = outer_xapk.read(apk_name)
-                    apk = APK(apk_bytes, raw=True)
-                    inner_names = apk.get_files()
-
-                    has_so = any(f.startswith(f"lib/{inner_arch}/") and f.endswith(".so") for f in inner_names)
-                    has_any_so = any(f.startswith("lib/") and f.endswith(".so") for f in inner_names)
-                    has_armeabi = any(f.startswith("lib/armeabi") and f.endswith(".so") for f in inner_names)
-
-                    if has_so:
-                        logger.info(f" ├── Valid {inner_arch} libs verified in nested {apk_name}.")
-                        return True, None
-                    elif not has_any_so:
-                        logger.info(f" ├── [✓] Universal APK (architecture-independent, no native libs) verified in nested {apk_name}.")
-                        return True, None
-                    elif inner_arch == "arm64-v8a" and has_armeabi:
-                        logger.info(f" ├── [✓] 32-bit ARM (armeabi-v7a compatible with {inner_arch}) verified in nested {apk_name}.")
-                        return True, None
-            return False, "incorrect_arch_libs"
-
-        except (BadZipFile, OSError):
-                return False, "no_xapk"
+        from architecture import compatible
+        return (True, None) if compatible(xapk, arch) else (False, "no_libs")
 
     def check_xapk_version(self, xapk: Path, version_name: str, package_name: str) -> tuple[bool, str | None]:
         try:
@@ -514,7 +636,10 @@ class Downloader:
                 for candidate in candidates:
                     try:
                         apk_bytes = outer_xapk.read(candidate)
-                        detected_version = APK(apk_bytes, raw=True).version_name
+                        manifest = APK(apk_bytes, raw=True)
+                        if manifest.package != package_name:
+                            continue
+                        detected_version = manifest.version_name
 
                         normalised_detected_version = self.normalise_version_name(detected_version)
                         
@@ -543,32 +668,14 @@ class Downloader:
         return False, reason
 
     def apk_arch(self, apk: Path, arch: str) -> tuple[bool, str | None]:
-        normalised_arch = arch.replace('_', '-') if "x86_64" not in arch else "x86_64"
-
-        try:
-            with ZipFile(apk, "r") as apk_zip:
-                inner_names = apk_zip.namelist()
-
-                has_so = any(f.startswith(f"lib/{normalised_arch}/") and f.endswith(".so") for f in inner_names)
-                has_any_so = any(f.startswith("lib/") and f.endswith(".so") for f in inner_names)
-                has_armeabi = any(f.startswith("lib/armeabi") and f.endswith(".so") for f in inner_names)
-
-                if has_so:
-                    logger.info(f" ├── [✓] Valid {normalised_arch} libs verified in {apk.name}.")
-                    return True, None
-                elif not has_any_so:
-                    logger.info(f" ├── [✓] Universal APK (architecture-independent, no native libs) verified in {apk.name}.")
-                    return True, None
-                elif normalised_arch == "arm64-v8a" and has_armeabi:
-                    logger.info(f" ├── [✓] 32-bit ARM (armeabi-v7a compatible with {normalised_arch}) verified in {apk.name}.")
-                    return True, None
-                return False, "no_libs"
-
-        except (BadZipFile, OSError):
-                return False, "no_apk"
+        from architecture import compatible
+        return (True, None) if compatible(apk, arch) else (False, "no_libs")
 
     def apk_version(self, package: Path, target_version: str, package_name: str | None = None) -> tuple[bool, str | None]:
-        detected_version = APK(package).version_name
+        manifest = APK(package)
+        if package_name and manifest.package != package_name:
+            return False, "incorrect_package"
+        detected_version = manifest.version_name
 
         normalise_detected_version = self.normalise_version_name(detected_version)
 

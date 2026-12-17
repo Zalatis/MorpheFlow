@@ -407,6 +407,9 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
                 "winning_attempt_number": attempt_val,
                 "download_url": f"/files/{package}/{best_ver}/{best_loc.name}",
                 "apk_name": best_loc.name,
+                "patch_version": best_info.get("patch_version"),
+                "recommended_version": best_info.get("recommended_version"),
+                "repos": best_info.get("repos", []),
                 "attempts": detailed_attempts,
                 "patch_owners": patch_owners,
                 "applied_patches": norm_applied,
@@ -690,6 +693,7 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
         "winning_attempt_number": card_primary.get("attempt_number") if card_status == "success" else None,
         "download_url": download_url,
         "apk_name": apk_name,
+        "patch_version": (pkg_entry or {}).get(card_version, {}).get("patch_version"),
         "attempts": detailed_attempts,
         "patch_owners": patch_owners,
         "applied_patches": card_primary.get("applied_patches", []),
@@ -781,7 +785,7 @@ def get_apps_list() -> list[dict[str, Any]]:
     active_apps_map: dict[str, dict[str, Any]] = {}
     for item in raw_active_apps:
         if isinstance(item, dict):
-            pkg = str(item.get("package_name") or item.get("package") or "").strip()
+            pkg = str(item.get("package") or item.get("package_name") or "").strip()
             if pkg:
                 active_apps_map[pkg] = item
 
@@ -940,11 +944,11 @@ def add_or_update_app(app_data: dict[str, Any]) -> dict[str, Any]:
     Places new active apps cleanly inside the active packages section above commented apps
     and section headers, preserving all existing comments and formatting.
     """
-    package = (app_data.get("package_name") or app_data.get("package") or "").strip()
+    package = (app_data.get("package") or app_data.get("package_name") or "").strip()
     if not package:
         raise ValueError("App package name is required.")
 
-    repos = app_data.get("repos") or []
+    repos = app_data.get("repos") or ["https://github.com/MorpheApp/morphe-patches"]
     if isinstance(repos, str):
         repos = [repos]
     repos = [r.strip() for r in repos if isinstance(r, str) and r.strip()]
@@ -1093,16 +1097,29 @@ def delete_patch_repo(repo_url: str) -> bool:
     return False
 
 
+def load_sources():
+    if not SOURCES_PATH.is_file():
+        return {}
+    with SOURCES_PATH.open(encoding="utf-8") as stream:
+        return get_yaml_instance().load(stream) or {}
+
+
 def get_full_config() -> dict[str, Any]:
+    from scripts.architecture import preferences
+    overrides = preferences(DATA_DIR)
     apps_list = get_apps_list()
     settings = get_all_settings()
     sys_settings = settings.get("system", {})
+    for item in apps_list:
+        item["target_arch"] = overrides.get(item["package"], sys_settings.get("architecture", "universal"))
     tunnels_settings = settings.get("tunnels", {})
     ts_url = tunnels_settings.get("tailscale", {}).get("base_url", "")
 
     return {
         **sys_settings,
         "patch_repos": get_patch_repos(),
+        "supports_patch_files": True,
+        "app_sources": load_sources(),
         "packages": apps_list,
         "apps": apps_list,
         "tailscale": {"base_url": ts_url},
@@ -1169,7 +1186,7 @@ def get_all_settings() -> dict[str, Any]:
 
     return {
         "system": {
-            "architecture": str(data.get("architecture") or "arm64-v8a"),
+            "architecture": str(data.get("architecture") or "universal"),
             "striplibs": bool(data.get("striplibs", True)),
             "low_spec_mode": bool(data.get("low_spec_mode", True)),
             "schedule_time": schedule_time,
@@ -1487,4 +1504,3 @@ try:
     apply_timezone()
 except Exception:
     pass
-

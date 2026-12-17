@@ -330,7 +330,8 @@ function setupEventListeners() {
     clearTimeout(storeSearchTimeout);
     storeSearchTimeout = setTimeout(() => {
       storeSearchQuery = e.target.value;
-      renderStoreCatalog(true);
+      if (currentStoreSubtab === 'bundles') renderStoreBundles();
+      else renderStoreCatalog(true);
     }, 200);
   });
 
@@ -835,7 +836,7 @@ function renderStatus(data) {
 
   const activePackages = Array.isArray(data.active_packages)
     ? data.active_packages
-    : (data.active_lock?.package ? [data.active_lock.package] : []);
+    : (data.active_run?.package || data.active_lock?.package || '').split(',').filter(Boolean);
   state.activePackages = activePackages;
 
   if (data.is_running) {
@@ -1181,6 +1182,7 @@ function switchTab(tabName, targetPath = null) {
   } else if (tabName === 'apps') {
     renderConfiguredApps();
   } else if (tabName === 'store') {
+    loadCatalogSyncState();
     renderStoreCatalog();
   } else if (tabName === 'pipeline') {
     loadPipelineViewLogs();
@@ -1480,21 +1482,17 @@ function renderDrawerReposSection(repos) {
 // Hallmark Monolith: Helper Logic for Ecosystem Bundles & App Versions
 // ---------------------------------------------------------------------------
 function getRecommendedTargetVersion(pkg) {
-  if (rawCompatibilitiesData && Array.isArray(rawCompatibilitiesData)) {
-    for (const compList of rawCompatibilitiesData) {
-      if (Array.isArray(compList)) {
-        for (const item of compList) {
-          if (item && (item.packageName === pkg || item.name === pkg)) {
-            if (item.targets && item.targets.length > 0 && item.targets[0].version) {
-              return item.targets[0].version;
-            }
-          }
-        }
-      }
-    }
+  // Use the CLI requirement only while the same repositories are connected.
+  const result = state.configuredApps?.find(a => (a.package || a.package_name) === pkg)?.last_result;
+  const connected = mfConnected(pkg).map(mfRepoKey);
+  if (result?.recommended_version && result.repos?.length === connected.length &&
+      result.repos.every(repo => connected.includes(mfRepoKey(repo)))) {
+    return String(result.recommended_version);
   }
-  if (typeof MORPHE_DEFAULT_APPS !== 'undefined' && MORPHE_DEFAULT_APPS[pkg]?.target_version) {
-    return MORPHE_DEFAULT_APPS[pkg].target_version;
+  // Ignore recommendations from unconnected repositories.
+  for (const bundle of mfBundles(pkg)) {
+    const match = bundle.patches.find(p => !p.isUniversal && typeof p.targetVersion === 'string' && p.targetVersion);
+    if (match) return match.targetVersion;
   }
   return null;
 }
@@ -1727,6 +1725,7 @@ function getCompatiblePatchesForPackage(pkg) {
         matchingPatches.push({
           name: patch.name,
           description: patch.description || '',
+          recommended: patch.default ?? patch.use,
           default: isUniversal ? (patch.default === true || patch.use === true) : (patch.default !== false && patch.use !== false),
           targetVersion,
           isUniversal: Boolean(isUniversal)
@@ -1737,7 +1736,7 @@ function getCompatiblePatchesForPackage(pkg) {
     if (matchingPatches.length > 0) {
       result.push({
         bundleName: bundle.name || bundle.repo,
-        bundleRepo: bundle.repo ? (bundle.repo.startsWith('http') ? bundle.repo : `https://github.com/${bundle.repo}`) : '',
+        bundleRepo: formatRepoUrl(bundle.source || 'github', bundle.repo || ''),
         author: bundle.author || '',
         stars: bundle.stars || 0,
         patches: matchingPatches
@@ -1759,6 +1758,7 @@ function getCompatiblePatchesForPackage(pkg) {
           patches: pList.map(p => ({
             name: p.name,
             description: p.description || '',
+            recommended: p.recommended,
             default: p.default !== false,
             targetVersion: null,
             isUniversal: false
@@ -1904,14 +1904,9 @@ function getAppVersionInfo(app) {
   const targetVer = recTarget ? (recTarget.startsWith('v') ? recTarget : `v${recTarget}`) : null;
 
   // 3. Patch Bundle Version
-  let patchBundleVer = 'v1.0.0';
+  let patchBundleVer = '—';
   if (lastRes && lastRes.patch_version) {
     patchBundleVer = lastRes.patch_version.startsWith('v') ? lastRes.patch_version : `v${lastRes.patch_version}`;
-  } else if (rawBundlesData && rawBundlesData.length > 0) {
-    const defaultBundle = rawBundlesData.find(b => b.repo && b.repo.toLowerCase().includes('morphe-patches'));
-    if (defaultBundle && defaultBundle.version) {
-      patchBundleVer = defaultBundle.version.startsWith('v') ? defaultBundle.version : `v${defaultBundle.version}`;
-    }
   }
 
   // 4. Latest Available Patch Bundle Version upstream
@@ -2000,7 +1995,7 @@ function getAppVersionInfo(app) {
     }
   }
 
-  if (latestPatchVer && patchBundleVer) {
+  if (latestPatchVer && patchBundleVer && patchBundleVer !== '—') {
     const pCmp = compareSemVer(patchBundleVer, latestPatchVer);
     if (pCmp < 0) {
       patchUpdate = true;
@@ -2128,13 +2123,8 @@ function renderOverview() {
       statusPill = `<span class="status-pill status-pill-failed">Failed</span>`;
     }
 
-    const communityBundles = getCompatiblePatchesForPackage(pkg);
-    const communityRepos = communityBundles.map(b => b.bundleRepo).filter(Boolean);
-    const catalogRepos = catalogItem?.supported_repos || [];
     const allSources = Array.from(new Set([
-      ...repos,
-      ...communityRepos,
-      ...catalogRepos
+      ...mfConnected(pkg)
     ].filter(Boolean)));
 
     const primaryRepo = allSources.length > 0 ? cleanRepoSlug(allSources[0]) : 'MorpheApp/morphe-patches';
@@ -2340,13 +2330,8 @@ function renderConfiguredApps() {
     const isEnabled = app.enabled !== false;
     const repos = app.repos || [];
     const catalogItem = (morpheCatalogData && morpheCatalogData[pkg]) ? morpheCatalogData[pkg] : null;
-    const communityBundles = getCompatiblePatchesForPackage(pkg);
-    const communityRepos = communityBundles.map(b => b.bundleRepo).filter(Boolean);
-    const catalogRepos = catalogItem?.supported_repos || [];
     const allSources = Array.from(new Set([
-      ...repos,
-      ...communityRepos,
-      ...catalogRepos
+      ...mfConnected(pkg)
     ].filter(Boolean)));
 
     const friendlyName = app.name || catalogItem?.name || getFallbackAppName(pkg);
@@ -2623,8 +2608,8 @@ async function loadCatalogSyncState() {
     const textEl = document.getElementById('store-sync-text');
     const statsEl = document.getElementById('store-catalog-stats');
     if (textEl && data.last_synced_at) {
-      const minutesAgo = Math.max(1, Math.round((Date.now() - data.last_synced_at) / 60000));
-      textEl.textContent = minutesAgo < 60 ? `Synced ${minutesAgo}m ago (Hourly)` : `Hourly Scan Active`;
+      const minutesAgo = Math.max(0, Math.round((Date.now() - data.last_synced_at) / 60000));
+      textEl.textContent = minutesAgo ? 'Synced ' + minutesAgo + 'm ago' : 'Synced just now';
     }
     if (statsEl && data.total_apps) {
       statsEl.textContent = `${data.total_apps} Apps · ${data.total_bundles} Bundles`;
@@ -2646,12 +2631,14 @@ async function syncCommunityCatalogNow() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
 
-    showToast(`Synced ${data.total_apps || 1354} community apps and ${data.total_bundles || 365} bundles!`, 'success');
-    await fetchMorpheCatalog(true);
+    if (!await fetchMorpheCatalog(true, false)) throw new Error('Unable to load refreshed catalog');
     await loadCatalogSyncState();
-    renderStoreCatalog(true);
+    await renderStoreCatalog(true);
+    if (currentStoreSubtab === 'bundles') renderStoreBundles();
+    showToast('Synced ' + data.total_apps + ' community apps and ' + data.total_bundles + ' bundles!', 'success');
   } catch (err) {
-    showToast(`Catalog sync error: ${err.message}`, 'error');
+    if (textEl) textEl.textContent = 'Sync failed';
+    showToast('Catalog sync error: ' + err.message, 'error');
   } finally {
     if (btn) btn.disabled = false;
     if (icon) icon.classList.remove('spin-icon');
@@ -2709,6 +2696,14 @@ async function renderStoreCatalog(resetLimit = true) {
 
   const allApps = Object.values(morpheCatalogData);
   updateStoreCategoryDropdown(allApps);
+  for (const [selector, label, count] of [
+    ['#btn-subtab-apps', 'Applications', allApps.length],
+    ['#btn-subtab-bundles', 'Patch Bundles', rawBundlesData.length],
+    ['#store-category-pills [data-cat="all"]', 'All', allApps.length]
+  ]) {
+    const el = document.querySelector(selector);
+    if (el) el.textContent = label + ' (' + count.toLocaleString() + ')';
+  }
 
   const q = storeSearchQuery.toLowerCase().trim();
   const cat = storeCurrentCategory;
@@ -2723,6 +2718,10 @@ async function renderStoreCatalog(resetLimit = true) {
       const name = (app.name || '').toLowerCase();
       const pkg = (app.package || '').toLowerCase();
       const desc = (app.description || '').toLowerCase();
+      if (q.includes('/')) {
+        const slug = cleanRepoSlug(q);
+        return (app.supported_repos || []).some(url => cleanRepoSlug(url.toLowerCase()) === slug);
+      }
       return name.includes(q) || pkg.includes(q) || desc.includes(q);
     }
     return true;
@@ -2908,7 +2907,7 @@ function filterAppsByRepo(repoSlug) {
   if (searchInput) {
     searchInput.value = repoSlug;
     storeSearchQuery = repoSlug;
-    renderStoreCatalog(true);
+    changeStoreCategory('all');
   }
 }
 
@@ -3122,9 +3121,9 @@ function openProvisionModal(name, pkg) {
     recVerEl.textContent = recVer ? (recVer.startsWith('v') ? recVer : `v${recVer}`) : 'Latest Compatible';
   }
 
-  const bestRepo = (catalogItem?.supported_repos && catalogItem.supported_repos[0]) || 'https://github.com/MorpheApp/morphe-patches';
-  if (repoInput) repoInput.value = bestRepo;
 
+  const bestRepo = mfConnected(pkg)[0];
+  if (repoInput) { repoInput.value = bestRepo; repoInput.readOnly = true; }
   renderProvisionPatches(pkg, bestRepo);
   modal.classList.add('open');
 }
@@ -3133,12 +3132,12 @@ function renderProvisionPatches(pkg, defaultRepo) {
   const container = document.getElementById('prov-patches-container');
   if (!container) return;
 
-  const bundleGroups = getCompatiblePatchesForPackage(pkg);
+  const bundleGroups = mfBundles(pkg).filter(b => b.patches.length);
 
   if (bundleGroups.length === 0) {
     container.innerHTML = `
       <div style="text-align: center; padding: 2rem 1rem; color: var(--text-muted); font-size: 0.8125rem;">
-        No specific patch metadata bundled. Default Morphe compatibility patches will be automatically applied.
+        No patches listed for the connected repository. Use Settings → Connected Patch Repositories to choose another source.
       </div>
     `;
     return;
@@ -3191,17 +3190,20 @@ function renderProvisionPatches(pkg, defaultRepo) {
             <span style="font-weight: 600; font-size: 0.8125rem; color: var(--text-primary);">${isAppSpecific ? '📦' : '🌐'} ${escapeHtml(group.bundleName)}</span>
             ${group.author ? `<span style="font-size: 0.6875rem; color: var(--text-muted);">by ${escapeHtml(group.author)}</span>` : ''}
           </div>
-          <div style="display: flex; align-items: center; gap: 0.5rem; flex-shrink: 0;">
+          <div class="prov-bundle-ctrls">
             <span class="prov-bundle-count" style="font-size: 0.6875rem; color: var(--text-muted);">${patches.length} Patches</span>
-            <button type="button" class="btn-micro" onclick="event.stopPropagation(); toggleBundleSelectAll('${accordionKey}', true)">All</button>
-            <button type="button" class="btn-micro" onclick="event.stopPropagation(); toggleBundleSelectAll('${accordionKey}', false)">None</button>
+            <div class="patch-selection-actions" role="group" aria-label="Select bundle patches">
+              <button type="button" class="btn-micro" onclick="event.stopPropagation(); toggleBundleSelectAll('${accordionKey}', true)">All</button>
+              <button type="button" class="btn-micro" onclick="event.stopPropagation(); toggleBundleSelectAll('${accordionKey}', 'recommended')">Recommended</button>
+              <button type="button" class="btn-micro" onclick="event.stopPropagation(); toggleBundleSelectAll('${accordionKey}', false)">None</button>
+            </div>
           </div>
         </div>
 
         <div class="prov-patch-list" id="${listId}" style="${defaultOpen ? 'display: flex;' : 'display: none;'} flex-direction: column; padding: 0.5rem; gap: 0.25rem; background: var(--surface-lowest); max-height: 240px; overflow-y: auto;">
           ${patches.map(p => `
             <label class="prov-patch-item" style="display: flex; align-items: flex-start; gap: 0.625rem; padding: 0.4rem 0.5rem; border-radius: var(--radius-sm); cursor: pointer;">
-              <input type="checkbox" name="prov-patch" data-bundle="${groupIdx}" value="${escapeHtml(p.name)}" data-repo="${escapeHtml(group.bundleRepo)}" ${p.default ? 'checked' : ''} style="margin-top: 0.2rem; accent-color: var(--accent-base);">
+              <input type="checkbox" name="prov-patch" data-recommended="${p.recommended}" data-universal="${p.isUniversal}" data-bundle="${groupIdx}" value="${escapeHtml(p.name)}" data-repo="${escapeHtml(group.bundleRepo)}" ${p.default ? 'checked' : ''} style="margin-top: 0.2rem; accent-color: var(--accent-base);">
               <div class="prov-patch-content" style="flex: 1; min-width: 0;">
                 <div class="prov-patch-name" style="font-size: 0.8125rem; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
                   <span>${escapeHtml(p.name)}</span>
@@ -3241,6 +3243,7 @@ function renderProvisionPatches(pkg, defaultRepo) {
         </span>
         <div class="patch-section-divider-line"></div>
       </div>
+      <button type="button" class="btn-micro patch-universal-action" onclick="mfClearProvision()">Disable all universal patches</button>
       ${univBundles.map((item, idx) => renderBundleAccordion(item, false, appBundles.length === 0 && idx === 0)).join('')}
     `;
   }
@@ -3260,7 +3263,14 @@ function toggleBundleAccordion(key) {
 
 function toggleBundleSelectAll(key, isSelectAll) {
   const checkboxes = document.querySelectorAll(`#prov-patch-list-${key} input[name="prov-patch"]`);
-  checkboxes.forEach(cb => { cb.checked = Boolean(isSelectAll); });
+  selectProvisionPatches(checkboxes, isSelectAll);
+}
+
+function selectProvisionPatches(checkboxes, mode) {
+  checkboxes.forEach(cb => {
+    if (mode !== 'recommended') cb.checked = Boolean(mode);
+    else if (['true','false'].includes(cb.dataset.recommended)) cb.checked = cb.dataset.recommended === 'true';
+  });
 }
 
 function filterProvPatches(query) {
@@ -3413,7 +3423,7 @@ function closeAppUpdateModal(e) {
 
 function toggleAllProvPatches(selectAll) {
   const checkboxes = document.querySelectorAll('#prov-patches-container input[name="prov-patch"]');
-  checkboxes.forEach(cb => { cb.checked = Boolean(selectAll); });
+  selectProvisionPatches(checkboxes, selectAll);
 }
 
 function closeProvisionModal(e) {
@@ -3443,10 +3453,10 @@ async function confirmProvisionApp() {
   }));
 
   const catalogItem = (morpheCatalogData && morpheCatalogData[pkg]) ? morpheCatalogData[pkg] : null;
-  const bundleGroups = getCompatiblePatchesForPackage(pkg);
+  const bundleGroups = mfBundles(pkg).filter(b => b.patches.length);
   const allCommunityRepos = Array.from(new Set([
     repo,
-    ...(catalogItem?.supported_repos || []),
+    ...mfConnected(pkg),
     ...bundleGroups.map(b => b.bundleRepo).filter(Boolean),
     ...selectedPatches.map(p => p.repo).filter(Boolean)
   ].filter(Boolean)));
@@ -3463,7 +3473,10 @@ async function confirmProvisionApp() {
         name: name || pkg,
         repo_url: repo,
         all_repos: allCommunityRepos,
-        patches: selectedPatches
+        patches: Array.from(document.querySelectorAll('#prov-patches-container input[name="prov-patch"]'), cb => ({
+          name: cb.value, repo: cb.dataset.repo || repo,
+          enabled: cb.checked, universal: cb.dataset.universal === "true"
+        }))
       })
     });
     const result = await res.json();
@@ -3488,7 +3501,7 @@ let currentAppliedBundles = [];
 let currentManagePatchesState = new Map();
 let currentManageSearchFilter = '';
 
-function openAppliedPatchesModal(pkg) {
+async function openAppliedPatchesModal(pkg) {
   currentAppliedPkg = pkg;
   currentManageSearchFilter = '';
   currentManagePatchesState.clear();
@@ -3513,18 +3526,20 @@ function openAppliedPatchesModal(pkg) {
   const baseApkSub = document.getElementById('applied-base-apk-sub');
   const customUrl = app?.base_apk_url || (app?.options && app?.options.base_apk_url);
   if (baseApkLabel) {
-    baseApkLabel.textContent = customUrl ? 'Base APK: Custom URL configured' : 'Base APK: APKPure Auto-Fetch';
+    baseApkLabel.textContent = customUrl ? 'Base APK: Custom URL configured' : ('Base APK: ' + (state.appSources?.[pkg]?.type && state.appSources[pkg].type !== 'auto' ? state.appSources[pkg].type : 'Google Play Store Auto-Fetch'));
   }
   if (baseApkSub) {
     baseApkSub.textContent = customUrl ? customUrl : 'Default automatic acquisition matching target architecture';
   }
 
   // Collect compatible bundles from community catalog
-  const bundles = getCompatiblePatchesForPackage(pkg);
+  await fetchMorpheCatalog().catch(err => console.warn('Using local patch options', err));
+  if (currentAppliedPkg !== pkg) return;
+  const bundles = mfBundles(pkg);
   currentAppliedBundles = bundles.slice();
 
   // If app has any configured repos not in community bundles, add them as custom bundles
-  const configuredRepos = Array.isArray(app?.repos) ? app.repos : [];
+  const configuredRepos = mfConnected(pkg);
   for (const cr of configuredRepos) {
     const slug = cleanRepoSlug(cr);
     if (!currentAppliedBundles.some(b => cleanRepoSlug(b.bundleRepo) === slug)) {
@@ -3538,7 +3553,17 @@ function openAppliedPatchesModal(pkg) {
   }
 
   // Pre-seed known patches from app.options
-  const appOptions = app?.options || {};
+
+  let appOptions;
+  try {
+    appOptions = await mfReadOptions(pkg, currentAppliedBundles, configuredRepos);
+  } catch (err) {
+    showToast('Cannot read patch options : ' + err.message, 'error');
+    return;
+  }
+  if (currentAppliedPkg !== pkg) return;
+
+  mfMergeLocalPatches(currentAppliedBundles, appOptions);
   const hasConfiguredOptions = Object.keys(appOptions).length > 0;
 
   // Track enabled patches
@@ -3553,7 +3578,7 @@ function openAppliedPatchesModal(pkg) {
 
       if (repoPatches[p.name] !== undefined) {
         isEnabled = Boolean(repoPatches[p.name]?.enabled);
-      } else if (!hasConfiguredOptions) {
+      } else if (!hasConfiguredOptions && !p.isUniversal) {
         isEnabled = Boolean(p.default);
       }
 
@@ -3561,30 +3586,12 @@ function openAppliedPatchesModal(pkg) {
         key,
         name: p.name,
         repo: bundleRepo,
+        recommended: p.recommended,
         owner: bundle.bundleName || bundle.bundleAuthor,
         desc: p.description || 'Applies bytecode mutation and feature modification.',
         enabled: isEnabled,
         isUniversal: Boolean(p.isUniversal)
       });
-    }
-  }
-
-  // If there are applied patches in options that weren't in bundle catalogs
-  for (const repoKey of Object.keys(appOptions)) {
-    const repoPatches = appOptions[repoKey]?.patches || {};
-    for (const [pName, pCfg] of Object.entries(repoPatches)) {
-      const key = `${pName}@@${repoKey}`;
-      if (!currentManagePatchesState.has(key) && (pCfg && pCfg.enabled)) {
-        currentManagePatchesState.set(key, {
-          key,
-          name: pName,
-          repo: repoKey,
-          owner: cleanRepoSlug(repoKey),
-          desc: 'Custom configured bytecode mutation.',
-          enabled: true,
-          isUniversal: determinePatchScope(pName, pCfg) === 'universal'
-        });
-      }
     }
   }
 
@@ -3784,7 +3791,7 @@ function renderManageAvailableBundles() {
     if (patches.length === 0) {
       patchesHtml = `
         <div style="font-size: 0.75rem; color: var(--text-muted); padding: 0.5rem 0.75rem;">
-          No patches listed in local cache for this source. Patches will be resolved during compilation.
+          No patches found in the catalog or saved options for this source.
         </div>
       `;
     } else {
@@ -3833,8 +3840,11 @@ function renderManageAvailableBundles() {
           </div>
           <div class="prov-bundle-ctrls">
             <span class="prov-bundle-count" data-count-repo="${escapeHtml(bundle.bundleRepo)}">${enabledInBundle}/${totalInBundle}</span>
-            <button type="button" class="btn-micro" onclick="event.preventDefault(); toggleManageBundleAll('${escapeHtml(bundle.bundleRepo)}', true)">All</button>
-            <button type="button" class="btn-micro" onclick="event.preventDefault(); toggleManageBundleAll('${escapeHtml(bundle.bundleRepo)}', false)">None</button>
+            <div class="patch-selection-actions" role="group" aria-label="Select bundle patches">
+              <button type="button" class="btn-micro" onclick="event.preventDefault(); toggleManageBundleAll('${escapeHtml(bundle.bundleRepo)}', true)">All</button>
+              <button type="button" class="btn-micro" onclick="event.preventDefault(); toggleManageBundleAll('${escapeHtml(bundle.bundleRepo)}', 'recommended')">Recommended</button>
+              <button type="button" class="btn-micro" onclick="event.preventDefault(); toggleManageBundleAll('${escapeHtml(bundle.bundleRepo)}', false)">None</button>
+            </div>
             <svg class="prov-bundle-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </div>
         </summary>
@@ -3845,7 +3855,7 @@ function renderManageAvailableBundles() {
     `;
   }).join('');
 
-  container.innerHTML = html || `
+  container.innerHTML = html ? `<button type="button" class="btn-micro patch-universal-action" onclick="mfClearUniversal()">Disable all universal patches</button>` + html : `
     <div style="text-align: center; padding: 1.5rem; color: var(--text-muted); font-size: 0.8125rem;">
       No patches found matching "${escapeHtml(currentManageSearchFilter)}".
     </div>
@@ -3891,12 +3901,33 @@ function clearAllAppliedPatches() {
   updateManageSummaryStatus();
 }
 
-function toggleManageBundleAll(bundleRepo, enableAll) {
-  for (const item of currentManagePatchesState.values()) {
-    if (cleanRepoSlug(item.repo) === cleanRepoSlug(bundleRepo)) {
-      item.enabled = Boolean(enableAll);
+// Unknown defaults leave the user's choices intact. Never infer defaults from enabled flags.
+async function applyPatchSelection(items, mode, pkg) {
+  if (mode !== 'recommended') {
+    for (const item of items) item.enabled = Boolean(mode);
+    return;
+  }
+  const official = items.filter(p => typeof p.recommended !== 'boolean' &&
+    mfRepoKey(p.repo) === mfRepoKey(MORPHE_OFFICIAL_REPO_URL));
+  if (official.length && state.config?.supports_patch_files) {
+    try {
+      const response = await fetch('/api/patch-defaults/' + encodeURIComponent(pkg), {cache:'no-store'});
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const {defaults} = await response.json();
+      for (const p of official) p.recommended = defaults[p.name];
+    } catch (err) {
+      showToast('Cannot load Morphe recommendations. Selection unchanged.', 'error');
+      return;
     }
   }
+  const known = items.filter(p => typeof p.recommended === 'boolean');
+  for (const p of known) p.enabled = p.recommended;
+  if (known.length < items.length) showToast('Patches without a published default were left unchanged.', 'info');
+}
+
+async function toggleManageBundleAll(bundleRepo, enableAll) {
+  const items = [...currentManagePatchesState.values()].filter(p => !bundleRepo || p.repo === bundleRepo);
+  await applyPatchSelection(items, enableAll, currentAppliedPkg);
   renderActiveAppliedPatches();
   renderManageAvailableBundles();
   updateManageSummaryStatus();
@@ -3968,38 +3999,7 @@ async function saveAppliedPatchesChanges() {
   if (saveBtn) saveBtn.disabled = true;
 
   try {
-    if (!app.options) app.options = {};
-
-    const configuredRepos = new Set(Array.isArray(app.repos) ? app.repos : []);
-
-    for (const [key, item] of currentManagePatchesState.entries()) {
-      const repo = item.repo;
-      if (!app.options[repo]) app.options[repo] = { patches: {} };
-      if (!app.options[repo].patches) app.options[repo].patches = {};
-
-      app.options[repo].patches[item.name] = {
-        enabled: Boolean(item.enabled)
-      };
-
-      if (item.enabled) {
-        configuredRepos.add(repo);
-      }
-    }
-
-    // Also include any bundles currently visible in modal
-    for (const b of currentAppliedBundles) {
-      if (b.bundleRepo) configuredRepos.add(b.bundleRepo);
-    }
-
-    app.repos = Array.from(configuredRepos).filter(Boolean);
-
-    const res = await fetch('/api/config/app', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(app)
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
+    await mfSaveOptions(currentAppliedPkg, currentManagePatchesState, currentAppliedBundles);
     showToast(`Saved patches for ${app.name || currentAppliedPkg}!`, 'success');
     closeAppliedPatchesModal();
     await loadConfig();
@@ -4221,7 +4221,7 @@ async function submitBaseApkAndBuild() {
     closeBaseApkModal();
     await loadConfig();
     // Dispatch build immediately
-    await runSingleAppPatch(pkg, true);
+    await runSingleAppPatch(pkg);
   } catch (err) {
     console.error('Base APK submission error:', err);
     if (statusEl) {
@@ -4277,7 +4277,7 @@ function updateDrawerFilterPillCounts() {
   const pillSelected = document.querySelector('.patch-filter-pill[data-patch-filter="selected"]');
   if (pillAll) pillAll.textContent = `All (${totalCount})`;
   if (pillApp) pillApp.textContent = `📦 App-Specific (${appCount})`;
-  if (pillUniv) pillUniv.textContent = `🌐 Universal (${univCount})`;
+  if (pillUniv) pillUniv.textContent = `🌐 Universal (${Array.from(currentDrawerPatchesState.values()).filter(p => p.isUniversal && p.enabled).length}/${univCount})`;
   if (pillSelected) pillSelected.textContent = `✅ Selected (${activeCount})`;
 }
 
@@ -4455,11 +4455,11 @@ async function openAppDrawer(pkg, tab = 'patches') {
   currentDrawerBaseApkMode = baseApkUrl ? 'custom' : 'auto';
 
   // 1. Collect compatible bundles from community catalog
-  const bundles = getCompatiblePatchesForPackage(pkg);
+  const bundles = mfBundles(pkg);
   currentDrawerBundles = bundles.slice();
 
   // 2. If app has any configured repos not in community bundles, add them as custom bundles
-  const configuredRepos = Array.isArray(app?.repos) ? app.repos : [];
+  const configuredRepos = mfConnected(pkg);
   for (const cr of configuredRepos) {
     const slug = cleanRepoSlug(cr);
     if (!currentDrawerBundles.some(b => cleanRepoSlug(b.bundleRepo) === slug)) {
@@ -4473,7 +4473,17 @@ async function openAppDrawer(pkg, tab = 'patches') {
   }
 
   // 3. Pre-seed known patches from app.options with option definitions and preserved values
-  const appOptions = app?.options || {};
+
+  let appOptions;
+  try {
+    appOptions = await mfReadOptions(pkg, currentDrawerBundles, configuredRepos);
+  } catch (err) {
+    showToast('Cannot read patch options : ' + err.message, 'error');
+    return;
+  }
+  if (currentDrawerPkg !== pkg) return;
+
+  mfMergeLocalPatches(currentDrawerBundles, appOptions);
   const hasConfiguredOptions = Object.keys(appOptions).length > 0;
 
   for (const bundle of currentDrawerBundles) {
@@ -4487,7 +4497,7 @@ async function openAppDrawer(pkg, tab = 'patches') {
 
       if (repoPatches[p.name] !== undefined) {
         isEnabled = Boolean(repoPatches[p.name]?.enabled);
-      } else if (!hasConfiguredOptions) {
+      } else if (!hasConfiguredOptions && !p.isUniversal) {
         isEnabled = Boolean(p.default);
       }
 
@@ -4499,6 +4509,7 @@ async function openAppDrawer(pkg, tab = 'patches') {
         key,
         name: p.name,
         repo: bundleRepo,
+        recommended: p.recommended,
         owner: bundle.bundleName || bundle.bundleAuthor,
         desc: p.description || 'Applies bytecode mutation and feature modification.',
         targetVersion: p.targetVersion || null,
@@ -4507,28 +4518,6 @@ async function openAppDrawer(pkg, tab = 'patches') {
         optionDefinitions: p.options || [],
         options: { ...existingOpts }
       });
-    }
-  }
-
-  // If there are applied patches in options that weren't in bundle catalogs
-  for (const repoKey of Object.keys(appOptions)) {
-    const repoPatches = appOptions[repoKey]?.patches || {};
-    for (const [pName, pCfg] of Object.entries(repoPatches)) {
-      const key = `${pName}@@${repoKey}`;
-      if (!currentDrawerPatchesState.has(key) && (pCfg && pCfg.enabled)) {
-        currentDrawerPatchesState.set(key, {
-          key,
-          name: pName,
-          repo: repoKey,
-          owner: cleanRepoSlug(repoKey),
-          desc: 'Custom configured bytecode mutation.',
-          targetVersion: null,
-          enabled: true,
-          isUniversal: determinePatchScope(pName, pCfg) === 'universal',
-          optionDefinitions: [],
-          options: (pCfg && typeof pCfg.options === 'object') ? { ...pCfg.options } : {}
-        });
-      }
     }
   }
 
@@ -4576,11 +4565,14 @@ function renderBaseApkSourceCard(pkg, src, recVer) {
       <div style="margin-bottom: 0.625rem;">
         <label class="form-label" style="font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); margin-bottom: 0.25rem;">Provider Choice</label>
         <select id="drawer-app-source-type" class="form-select" onchange="onDrawerSourceTypeChanged()" style="font-size: 0.75rem; font-weight: 600; padding: 0.375rem 0.5rem; background: var(--surface-raised); border: 1px solid var(--border-medium); border-radius: var(--radius-sm); color: var(--text-primary); width: 100%;">
-          <option value="auto" ${currentType === 'auto' ? 'selected' : ''}>⚡ Auto-Detect (Package-First Smart Chain)</option>
+          <option value="auto" ${currentType === 'auto' ? 'selected' : ''}>⚡ Automatic (Google Play first)</option>
           <option value="github" ${currentType === 'github' ? 'selected' : ''}>🐙 GitHub Upstream Releases (e.g. spocky/miproja1)</option>
           <option value="google_play" ${currentType === 'google_play' ? 'selected' : ''}>🛍️ Google Play / Aurora Store (goopdl)</option>
           <option value="apkmirror" ${currentType === 'apkmirror' ? 'selected' : ''}>🪞 APKMirror</option>
           <option value="apkpure" ${currentType === 'apkpure' ? 'selected' : ''}>📦 APKPure</option>
+          <option value="uptodown" ${currentType === 'uptodown' ? 'selected' : ''}>Uptodown</option>
+          <option value="apkcombo" ${currentType === 'apkcombo' ? 'selected' : ''}>APKCombo</option>
+          <option value="aptoide" ${currentType === 'aptoide' ? 'selected' : ''}>Aptoide</option>
           <option value="direct" ${currentType === 'direct' ? 'selected' : ''}>🔗 Custom Direct URL / Staged (base-apks)</option>
         </select>
       </div>
@@ -4644,8 +4636,8 @@ function renderDrawerBody(app) {
 
   const pkg = app.package || app.package_name;
   const isEnabled = app.enabled !== false;
-  const repos = Array.isArray(app.repos) ? app.repos : [];
-  const targetArch = (app.options && app.options.target_arch) || 'arm64-v8a';
+  const repos = currentDrawerBundles.map(b => b.bundleRepo);
+  const targetArch = app.target_arch || app.options?.target_arch || state.config?.architecture || 'universal';
   const recVer = getRecommendedTargetVersion(pkg) || 'Community Recommended';
   const baseApkUrl = app.base_apk_url || (app.options && app.options.base_apk_url) || '';
   const src = (state.appSources && state.appSources[pkg]) || { package: pkg, type: baseApkUrl ? 'direct' : 'auto', url: baseApkUrl };
@@ -4670,7 +4662,7 @@ function renderDrawerBody(app) {
           <select id="drawer-app-arch" class="form-select" style="font-size: 0.75rem; font-weight: 600; padding: 0.25rem 0.375rem; background: transparent; border: 1px solid var(--border-hairline); border-radius: var(--radius-xs); color: var(--text-primary); width: 100%;">
             <option value="arm64-v8a" ${targetArch === 'arm64-v8a' ? 'selected' : ''}>arm64-v8a (64-bit)</option>
             <option value="armeabi-v7a" ${targetArch === 'armeabi-v7a' ? 'selected' : ''}>armeabi-v7a (32-bit)</option>
-            <option value="universal" ${targetArch === 'universal' ? 'selected' : ''}>Universal (All ABIs)</option>
+            <option value="universal" ${targetArch === 'universal' ? 'selected' : ''}>Universal (auto → ARM64 + ARM32)</option>
           </select>
         </div>
 
@@ -4703,12 +4695,17 @@ function renderDrawerBody(app) {
           ${reposHtml}
         </div>
         <div style="display: flex; gap: 0.5rem; margin-top: 0.5rem;">
-          <input type="text" class="form-input" id="drawer-new-repo-url" placeholder="https://github.com/Owner/Repo" style="font-size: 0.75rem; padding: 0.35rem 0.5rem;">
+          <input type="text" class="form-input" id="drawer-new-repo-url" list="mf-repo-suggestions" placeholder="https://github.com/Owner/Repo" style="font-size: 0.75rem; padding: 0.35rem 0.5rem;">
           <button class="btn btn-secondary btn-sm" onclick="addDrawerRepo()" type="button">Add</button>
         </div>
       </div>
 
-      <!-- Upstream Base APK Source Provider & Verifier -->
+
+      <datalist id="mf-repo-suggestions">
+        ${Array.from(new Set([MORPHE_OFFICIAL_REPO_URL, ...(morpheCatalogData?.[pkg]?.supported_repos || []), ...state.globalRepos])).map(r => `<option value="${escapeHtml(r)}"></option>`).join('')}
+      </datalist>
+      <p class="text-muted">Only the official Morphe repository is connected by default. Removing the last repository restores this default for this app.</p>
+
       ${renderBaseApkSourceCard(pkg, src, recVer)}
 
       <!-- Deterministic Keystore Attached -->
@@ -4788,16 +4785,21 @@ function renderDrawerBody(app) {
           <label class="form-label" style="font-weight: 700; color: var(--text-primary); margin-bottom: 0.125rem; font-size: 0.875rem;">Bytecode Patches & Mutators</label>
           <div style="font-size: 0.6875rem; color: var(--text-secondary);">Select active patches, feature mutators, and community sources</div>
         </div>
-        <div style="display: flex; align-items: center; gap: 0.375rem; flex-wrap: wrap;">
+        <div class="patch-toolbar">
           <span class="badge badge-accent" id="drawer-applied-count-badge" style="font-weight: 700; font-size: 0.6875rem;">${activeCount} Active</span>
-          <button type="button" class="btn-micro" onclick="toggleAllDrawerPatches(true)">Select All</button>
-          <button type="button" class="btn-micro" onclick="toggleAllDrawerPatches(false)">Clear All</button>
-          <button type="button" class="btn-micro" onclick="toggleDrawerExpandAll(true)">Expand</button>
-          <button type="button" class="btn-micro" onclick="toggleDrawerExpandAll(false)">Collapse</button>
+          <div class="patch-selection-actions" role="group" aria-label="Select visible patches">
+            <button type="button" class="btn-micro" onclick="toggleAllDrawerPatches(true)">All</button>
+            <button type="button" class="btn-micro" onclick="toggleAllDrawerPatches('recommended')">Recommended</button>
+            <button type="button" class="btn-micro" onclick="toggleAllDrawerPatches(false)">None</button>
+          </div>
+          <div class="patch-selection-actions" role="group" aria-label="Expand or collapse patch sources">
+            <button type="button" class="btn-micro" onclick="toggleDrawerExpandAll(true)">Expand</button>
+            <button type="button" class="btn-micro" onclick="toggleDrawerExpandAll(false)">Collapse</button>
+          </div>
         </div>
       </div>
 
-      <!-- 4-Way Filter Pills -->
+      <button type="button" class="btn-micro patch-universal-action" onclick="toggleDrawerSectionAll('univ', false)">Disable all universal patches</button>
       <div style="display: flex; gap: 0.375rem; margin-bottom: 0.625rem; flex-wrap: wrap;">
         <button type="button" class="patch-filter-pill ${currentDrawerPatchFilter === 'all' ? 'active' : ''}" data-patch-filter="all" onclick="changeDrawerPatchFilter('all')">
           All (${totalCount})
@@ -4806,7 +4808,7 @@ function renderDrawerBody(app) {
           📦 App-Specific (${appCount})
         </button>
         <button type="button" class="patch-filter-pill ${currentDrawerPatchFilter === 'univ' ? 'active' : ''}" data-patch-filter="univ" onclick="changeDrawerPatchFilter('univ')">
-          🌐 Universal (${univCount})
+          🌐 Universal (${Array.from(currentDrawerPatchesState.values()).filter(p => p.isUniversal && p.enabled).length}/${univCount})
         </button>
         <button type="button" class="patch-filter-pill ${currentDrawerPatchFilter === 'selected' ? 'active' : ''}" data-patch-filter="selected" onclick="changeDrawerPatchFilter('selected')">
           ✅ Selected (${activeCount})
@@ -5124,8 +5126,11 @@ function renderDrawerAvailableBundles() {
           </div>
           <div class="prov-bundle-ctrls" style="display: flex; align-items: center; gap: 0.375rem; flex-shrink: 0;">
             <span class="prov-bundle-count" data-drawer-count-repo="${escapeHtml(bundleRepo)}" style="font-size: 0.6875rem; color: var(--text-muted); font-weight: 500;">${enabledInBundle}/${totalInBundle}</span>
-            <button type="button" class="btn-micro" onclick="event.preventDefault(); toggleDrawerBundleSubAll('${escapeHtml(bundleRepo)}', ${isUniversalSection}, true)">All</button>
-            <button type="button" class="btn-micro" onclick="event.preventDefault(); toggleDrawerBundleSubAll('${escapeHtml(bundleRepo)}', ${isUniversalSection}, false)">None</button>
+            <div class="patch-selection-actions" role="group" aria-label="Select bundle patches">
+              <button type="button" class="btn-micro" onclick="event.preventDefault(); toggleDrawerBundleSubAll('${escapeHtml(bundleRepo)}', ${isUniversalSection}, true)">All</button>
+              <button type="button" class="btn-micro" onclick="event.preventDefault(); toggleDrawerBundleSubAll('${escapeHtml(bundleRepo)}', ${isUniversalSection}, 'recommended')">Recommended</button>
+              <button type="button" class="btn-micro" onclick="event.preventDefault(); toggleDrawerBundleSubAll('${escapeHtml(bundleRepo)}', ${isUniversalSection}, false)">None</button>
+            </div>
             <svg class="prov-bundle-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </div>
         </summary>
@@ -5148,16 +5153,21 @@ function renderDrawerAvailableBundles() {
 
   let html = `
     <div class="drawer-section-wrapper" id="drawer-section-active" style="margin-bottom: 0.5rem;">
-      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem; padding-bottom: 0.35rem; border-bottom: 1px solid var(--border-hairline);">
+      <div class="section-heading-row" style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem; padding-bottom: 0.35rem; border-bottom: 1px solid var(--border-hairline);">
         <div style="display: flex; align-items: center; gap: 0.375rem;">
           <span style="font-size: 0.8125rem; font-weight: 700; color: var(--text-primary);">${sectionLabel}</span>
           <span class="badge ${badgeClass}" style="font-size: 0.625rem; font-weight: 700;">${totalMatchingPatches}</span>
         </div>
-        <div style="display: flex; align-items: center; gap: 0.25rem;">
-          <button type="button" class="btn-micro" onclick="toggleDrawerFilterSectionAll(true)">Select All</button>
-          <button type="button" class="btn-micro" onclick="toggleDrawerFilterSectionAll(false)">Clear</button>
-          <button type="button" class="btn-micro" onclick="toggleDrawerExpandAll(true)">Expand</button>
-          <button type="button" class="btn-micro" onclick="toggleDrawerExpandAll(false)">Collapse</button>
+        <div class="patch-toolbar">
+          <div class="patch-selection-actions" role="group" aria-label="Select visible patches">
+            <button type="button" class="btn-micro" onclick="toggleDrawerFilterSectionAll(true)">All</button>
+            <button type="button" class="btn-micro" onclick="toggleDrawerFilterSectionAll('recommended')">Recommended</button>
+            <button type="button" class="btn-micro" onclick="toggleDrawerFilterSectionAll(false)">None</button>
+          </div>
+          <div class="patch-selection-actions" role="group" aria-label="Expand or collapse patch sources">
+            <button type="button" class="btn-micro" onclick="toggleDrawerExpandAll(true)">Expand</button>
+            <button type="button" class="btn-micro" onclick="toggleDrawerExpandAll(false)">Collapse</button>
+          </div>
         </div>
       </div>
       <div id="drawer-bundles-sublist">
@@ -5184,33 +5194,20 @@ function renderDrawerAvailableBundles() {
   `;
 }
 
-function toggleDrawerBundleSubAll(bundleRepo, isUniversal, selectAll) {
-  for (const [key, item] of currentDrawerPatchesState.entries()) {
-    if (item.repo === bundleRepo) {
-      if (currentDrawerPatchFilter === 'all' || Boolean(item.isUniversal) === isUniversal) {
-        item.enabled = Boolean(selectAll);
-      }
-    }
-  }
-  renderDrawerActivePatches();
-  renderDrawerAvailableBundles();
-  updateDrawerFilterPillCounts();
+async function toggleDrawerBundleSubAll(bundleRepo, isUniversal, selectAll) {
+  await toggleDrawerFilterSectionAll(selectAll, bundleRepo);
 }
 
-function toggleDrawerFilterSectionAll(selectAll) {
-  for (const [key, item] of currentDrawerPatchesState.entries()) {
-    let match = true;
-    if (currentDrawerPatchFilter === 'app' && item.isUniversal) match = false;
-    if (currentDrawerPatchFilter === 'univ' && !item.isUniversal) match = false;
-    if (currentDrawerSearchFilter) {
-      const sMatch = item.name.toLowerCase().includes(currentDrawerSearchFilter) ||
-                     item.desc.toLowerCase().includes(currentDrawerSearchFilter);
-      if (!sMatch) match = false;
-    }
-    if (match) {
-      item.enabled = Boolean(selectAll);
-    }
-  }
+async function toggleDrawerFilterSectionAll(selectAll, repo) {
+  const items = [...currentDrawerPatchesState.values()].filter(p => {
+    if (repo && p.repo !== repo) return false;
+    if (currentDrawerPatchFilter === 'app' && p.isUniversal) return false;
+    if (currentDrawerPatchFilter === 'univ' && !p.isUniversal) return false;
+    if (currentDrawerPatchFilter === 'selected' && !p.enabled) return false;
+    return !currentDrawerSearchFilter || [p.name, p.desc].some(
+      text => (text || '').toLowerCase().includes(currentDrawerSearchFilter));
+  });
+  await applyPatchSelection(items, selectAll, currentDrawerPkg);
   renderDrawerActivePatches();
   renderDrawerAvailableBundles();
   updateDrawerFilterPillCounts();
@@ -5239,48 +5236,7 @@ function toggleDrawerSectionExpand(sectionType, isExpand) {
 }
 
 function toggleAllDrawerPatches(selectAll) {
-  for (const item of currentDrawerPatchesState.values()) {
-    if (currentDrawerSearchFilter) {
-      const match =
-        item.name.toLowerCase().includes(currentDrawerSearchFilter) ||
-        item.desc.toLowerCase().includes(currentDrawerSearchFilter) ||
-        item.owner.toLowerCase().includes(currentDrawerSearchFilter) ||
-        item.repo.toLowerCase().includes(currentDrawerSearchFilter);
-      if (match) {
-        item.enabled = Boolean(selectAll);
-      }
-    } else {
-      item.enabled = Boolean(selectAll);
-    }
-  }
-  renderDrawerActivePatches();
-  updateDrawerFilterPillCounts();
-
-  // Update DOM in-place without re-rendering accordions
-  const container = document.getElementById('drawer-bundles-container');
-  if (container) {
-    container.querySelectorAll('input[data-drawer-patch-key]').forEach(cb => {
-      const key = cb.dataset.drawerPatchKey;
-      if (key && currentDrawerPatchesState.has(key)) {
-        cb.checked = Boolean(currentDrawerPatchesState.get(key)?.enabled);
-      }
-    });
-
-    container.querySelectorAll('[data-drawer-count-repo]').forEach(countEl => {
-      const repo = countEl.dataset.drawerCountRepo;
-      if (repo) {
-        let enabledCount = 0;
-        let totalCount = 0;
-        for (const p of currentDrawerPatchesState.values()) {
-          if (cleanRepoSlug(p.repo) === cleanRepoSlug(repo)) {
-            totalCount++;
-            if (p.enabled) enabledCount++;
-          }
-        }
-        countEl.textContent = `${enabledCount}/${totalCount}`;
-      }
-    });
-  }
+  return toggleDrawerFilterSectionAll(selectAll);
 }
 
 function toggleDrawerExpandAll(expandAll) {
@@ -5376,106 +5332,32 @@ function filterDrawerPatches(keyword) {
   renderDrawerAvailableBundles();
 }
 
+
 function removeDrawerRepo(idx) {
-  if (!currentDrawerPkg) return;
-  const app = state.configuredApps.find(a => (a.package || a.package_name) === currentDrawerPkg);
-  if (app && Array.isArray(app.repos)) {
-    app.repos.splice(idx, 1);
-    const wasReposOpen = Boolean(document.getElementById('drawer-repos-collapsible')?.hasAttribute('open'));
-    renderDrawerBody(app);
-    if (wasReposOpen) {
-      const c = document.getElementById('drawer-repos-collapsible');
-      if (c) c.setAttribute('open', '');
-    }
-    renderDrawerActivePatches();
-    renderDrawerAvailableBundles();
-  }
+  const urls = currentDrawerBundles.map(b => b.bundleRepo);
+  urls.splice(idx, 1);
+  mfUpdateDrawerSources(urls);
 }
 
 function addDrawerRepo() {
-  if (!currentDrawerPkg) return;
   const input = document.getElementById('drawer-new-repo-url');
-  const url = input?.value?.trim();
+  const url = formatRepoUrl(input?.value?.trim() || '');
   if (!url) return;
-  const app = state.configuredApps.find(a => (a.package || a.package_name) === currentDrawerPkg);
-  if (app) {
-    if (!Array.isArray(app.repos)) app.repos = [];
-    if (!app.repos.includes(url)) {
-      app.repos.push(url);
-    }
-    const slug = cleanRepoSlug(url);
-    if (!currentDrawerBundles.some(b => cleanRepoSlug(b.bundleRepo) === slug)) {
-      currentDrawerBundles.push({
-        bundleName: slug.split('/')[1] || slug,
-        bundleAuthor: slug.split('/')[0] || 'Custom',
-        bundleRepo: url.startsWith('http') ? url : `https://github.com/${slug}`,
-        patches: []
-      });
-    }
-    input.value = '';
-    const wasReposOpen = Boolean(document.getElementById('drawer-repos-collapsible')?.hasAttribute('open'));
-    renderDrawerBody(app);
-    if (wasReposOpen) {
-      const c = document.getElementById('drawer-repos-collapsible');
-      if (c) c.setAttribute('open', '');
-    }
-    renderDrawerActivePatches();
-    renderDrawerAvailableBundles();
-    showToast(`Added repository ${slug}`, 'success');
-  }
+  const urls = currentDrawerBundles.map(b => b.bundleRepo);
+  mfUpdateDrawerSources([...urls, url]);
 }
-
 async function saveAppDrawerChanges() {
   if (!currentDrawerPkg) return;
   const app = state.configuredApps.find(a => (a.package || a.package_name) === currentDrawerPkg);
   if (!app) return;
 
   const enabledCheckbox = document.getElementById('drawer-app-enabled');
-  if (enabledCheckbox) {
-    app.enabled = enabledCheckbox.checked;
-  }
-
   const archSelect = document.getElementById('drawer-app-arch');
-  if (archSelect) {
-    if (!app.options) app.options = {};
-    app.options.target_arch = archSelect.value;
-  }
-
-  // Persist patches from currentDrawerPatchesState
-  if (!app.options) app.options = {};
-  const configuredRepos = new Set(Array.isArray(app.repos) ? app.repos : []);
-
-  for (const [key, item] of currentDrawerPatchesState.entries()) {
-    const repo = item.repo;
-    if (!app.options[repo]) app.options[repo] = { patches: {} };
-    if (!app.options[repo].patches) app.options[repo].patches = {};
-
-    const patchObj = {
-      enabled: Boolean(item.enabled)
-    };
-    if (item.options && typeof item.options === 'object' && Object.keys(item.options).length > 0) {
-      patchObj.options = item.options;
-    }
-
-    app.options[repo].patches[item.name] = patchObj;
-
-    if (item.enabled) {
-      configuredRepos.add(repo);
-    }
-  }
-
-  app.repos = Array.from(configuredRepos).filter(Boolean);
 
   const saveBtn = document.getElementById('btn-drawer-save');
   if (saveBtn) saveBtn.disabled = true;
-
   try {
-    const res = await fetch('/api/config/app', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(app)
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    await mfSaveOptions(currentDrawerPkg, currentDrawerPatchesState, currentDrawerBundles, archSelect?.value, enabledCheckbox?.checked);
     showToast(`Saved changes & patches for ${app.name || currentDrawerPkg}!`, 'success');
     closeAppDrawer();
     await loadConfig();
@@ -5551,7 +5433,7 @@ function buildObtainiumAppPayload(pkg, mode = obtainiumSourceMode) {
   if (mode === 'edge') {
     const origin = window.location.origin;
     const additionalSettings = JSON.stringify({
-      versionExtractionRegEx: '_([0-9][a-zA-Z0-9._-]*?)_(?:v[0-9][a-zA-Z0-9._-]*_)?patched\\.apk',
+      versionExtractionRegEx: '_([0-9][a-zA-Z0-9._-]*?)_(?:v[0-9][a-zA-Z0-9._-]*_)?patched(?:_[a-zA-Z0-9_-]+)?\\.apk$',
       matchGroupToUse: '1',
       apkFilterRegEx: '\\.apk$',
       autoCheckForUpdates: true
@@ -5596,6 +5478,55 @@ function getObtainiumDeepLink(pkg) {
   return `obtainium://app/${encodeURIComponent(JSON.stringify(payload))}`;
 }
 
+// Keep each configuration local and independently scannable, even for long selections.
+function openObtainiumQR(pkg) {
+  const packages = pkg ? [pkg] : [...obtainiumSelectedApps];
+  if (!packages.length) return;
+  const dialog = document.getElementById('obtainium-qr');
+  const canvas = dialog.querySelector('canvas');
+  const prev = dialog.querySelector('#qr-prev');
+  const next = dialog.querySelector('#qr-next');
+  const instructions = dialog.querySelector('#qr-instructions');
+  let index = 0;
+
+  function render() {
+    const current = packages[index];
+    dialog.querySelector('#qr-app').textContent = getAppDisplayName(current) + ' · ' + current;
+    dialog.querySelector('#qr-position').textContent = (index + 1) + ' / ' + packages.length;
+    prev.disabled = index === 0;
+    next.disabled = index === packages.length - 1;
+    canvas.hidden = true;
+    try {
+      const code = qrcode(0, 'M');
+      code.addData(getObtainiumRedirectUrl(current), 'Byte');
+      code.make();
+      const size = code.getModuleCount();
+      const scale = 6;
+      // Four white modules on each side keep the code readable in dark mode.
+      canvas.width = canvas.height = (size + 8) * scale;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#000';
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          if (code.isDark(y, x)) ctx.fillRect((x + 4) * scale, (y + 4) * scale, scale, scale);
+        }
+      }
+      canvas.hidden = false;
+      instructions.textContent = 'Scanning sends this app configuration to apps.obtainium.imranr.dev. Tap the redirect button there if Obtainium does not open automatically.';
+    } catch (error) {
+      instructions.textContent = 'Cannot create this QR code. Use the JSON file instead.';
+    }
+  }
+
+  dialog.querySelector('nav').hidden = packages.length === 1;
+  prev.onclick = () => { index--; render(); };
+  next.onclick = () => { index++; render(); };
+  render();
+  dialog.showModal();
+}
+
 function openObtainiumModal() {
   const modal = document.getElementById('modal-obtainium');
   if (!modal) return;
@@ -5610,6 +5541,9 @@ function openObtainiumModal() {
   renderObtainiumAppsList();
   updateObtainiumExportJson();
   modal.classList.add('open');
+  modal.querySelector('.modal-container').scrollTop = 0;
+  modal.querySelector('.modal-body').scrollTop = 0;
+  document.getElementById('obtainium-apps-list').scrollTop = 0;
 }
 
 function closeObtainiumModal(e) {
@@ -5674,6 +5608,7 @@ function renderObtainiumAppsList() {
             </div>
           </div>
         </label>
+        <button type="button" class="btn-micro" data-package="${escapeHtml(pkg)}" onclick="openObtainiumQR(this.dataset.package)">QR Code</button>
         <a href="${deepLink}" onclick="showToast('Opening ${escapeHtml(appName)} in Obtainium…', 'info')" class="btn-micro" style="text-decoration: none; display: inline-flex; align-items: center; gap: 0.25rem; flex-shrink: 0; padding: 0.25rem 0.5rem;" title="Directly add ${escapeHtml(appName)} in Obtainium">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
           <span>Open App</span>
@@ -5748,10 +5683,26 @@ function getObtainiumDirectDeepLink() {
   return `obtainium://apps/${encodeURIComponent(JSON.stringify(appsArray))}`;
 }
 
-function getObtainiumRedirectUrl() {
-  const direct = getObtainiumDirectDeepLink();
-  if (!direct || direct === '#') return '#';
+// The hosted redirect only accepts singular app/add links.
+function getObtainiumRedirectUrl(pkg) {
+  const direct = getObtainiumDeepLink(pkg);
   return `https://apps.obtainium.imranr.dev/redirect?r=${encodeURIComponent(direct)}`;
+}
+
+function openObtainiumHelper() {
+  const dialog = document.getElementById('obtainium-helper');
+  const list = dialog.querySelector('.helper-links');
+  list.replaceChildren();
+  for (const pkg of obtainiumSelectedApps) {
+    const link = document.createElement('a');
+    link.className = 'btn-secondary btn-sm';
+    link.textContent = getAppDisplayName(pkg) + ' · ' + pkg;
+    link.href = getObtainiumRedirectUrl(pkg);
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    list.append(link);
+  }
+  if (list.childElementCount) dialog.showModal();
 }
 
 function updateObtainiumExportJson() {
@@ -5762,8 +5713,10 @@ function updateObtainiumExportJson() {
   if (pre) pre.textContent = JSON.stringify(payload, null, 2);
 
   const directLink = getObtainiumDirectDeepLink();
-  const redirectUrl = getObtainiumRedirectUrl();
 
+
+  const qrBtn = document.getElementById('btn-obtainium-qr');
+  if (qrBtn) qrBtn.disabled = obtainiumSelectedApps.size === 0;
   const openBtn = document.getElementById('btn-open-obtainium-direct');
   if (openBtn) {
     openBtn.setAttribute('href', directLink);
@@ -5775,7 +5728,7 @@ function updateObtainiumExportJson() {
 
   const redirectLinkEl = document.getElementById('btn-open-obtainium-redirect');
   if (redirectLinkEl) {
-    redirectLinkEl.setAttribute('href', redirectUrl);
+    redirectLinkEl.disabled = !obtainiumSelectedApps.size;
   }
 }
 
@@ -5819,30 +5772,8 @@ function openDirectObtainiumDeepLink(e) {
     return;
   }
 
-  // Backup: Copy configuration to clipboard silently in background
-  try {
-    const payload = getObtainiumExportPayload();
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(JSON.stringify(payload, null, 2)).catch(() => {});
-    }
-  } catch (_) {}
-
-  // If more than 3 apps are selected, Android intent URLs (>2KB) get truncated by the OS.
-  // We automatically trigger file download and explain the reliable import step.
-  if (selected.length > 3) {
-    if (e && e.preventDefault) e.preventDefault();
-    downloadObtainiumJson();
-    showToast(`Bulk file downloaded for ${selected.length} apps! In Obtainium: Settings ➔ Import / Export ➔ Import from File`, 'info');
-    return;
-  }
-
-  const deepLink = getObtainiumDirectDeepLink();
-  showToast(`Launching Obtainium for ${selected.length} app${selected.length > 1 ? 's' : ''}…`, 'info');
-
-  // Allow native anchor navigation, or trigger location.href if not navigated
-  if (!e || !e.target || e.target.getAttribute('href') !== deepLink) {
-    window.location.href = deepLink;
-  }
+  // The direct app scheme supports arrays. Leave the anchor's user gesture intact.
+  if (!e) window.location.href = getObtainiumDirectDeepLink();
 }
 
 // ---------------------------------------------------------------------------
@@ -6297,13 +6228,13 @@ async function saveDrawerSource(pkg, notify = true) {
         url: directUrl,
       }),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const resData = await res.json();
+    if (!res.ok) throw new Error(resData.detail || resData.error || String(res.status));
     if (!state.appSources) state.appSources = {};
     state.appSources[pkg] = resData.source || { package: pkg, type, repo, asset_pattern: pattern, url: directUrl };
 
     // Also update base_apk_url on package options for backwards compatibility
-    if (directUrl) {
+    if (!state.config?.supports_patch_files && directUrl) {
       await fetch('/api/config/app/base-apk', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -6345,6 +6276,7 @@ async function patchAllWaitingApps() {
   const btnApps = document.getElementById('btn-apps-patch-all-waiting');
 
   let waitingApps = (state.configuredApps || []).filter(app => {
+    if (app.enabled === false) return false;
     const pkg = app.package || app.package_name;
     const ver = getAppVersionInfo(app);
     const isRunning = (state.activePackages || []).includes(pkg);
@@ -6354,12 +6286,13 @@ async function patchAllWaitingApps() {
   // If no apps are strictly awaiting compilation, check if user wishes to force rebuild all targets
   if (waitingApps.length === 0) {
     const availableApps = (state.configuredApps || []).filter(app => {
+    if (app.enabled === false) return false;
       const pkg = app.package || app.package_name;
       return !(state.activePackages || []).includes(pkg);
     });
 
     if (availableApps.length === 0) {
-      showToast('All configured applications are currently compiling.', 'info');
+      showToast('No enabled applications available to build.', 'info');
       openTerminalAndConnect();
       return;
     }
@@ -6383,7 +6316,7 @@ async function patchAllWaitingApps() {
     btnApps.innerHTML = '<span class="live-pulse-dot" style="margin-right: 4px;"></span><span>Dispatching…</span>';
   }
 
-  showToast(`Dispatching parallel builds for ${waitingPkgs.length} apps...`, 'info');
+  showToast(`Submitting builds for ${waitingPkgs.length} apps...`, 'info');
 
   try {
     const res = await fetch('/api/run/batch', {
@@ -6394,18 +6327,18 @@ async function patchAllWaitingApps() {
     const data = await res.json().catch(() => ({}));
     if (res.status === 409) {
       showToast(data.message || 'Build already in progress for one or more packages.', 'warning');
-      await refreshStatus();
+      await loadStatus();
       openTerminalAndConnect();
       return;
     }
     if (!res.ok) {
       throw new Error(data.message || `HTTP ${res.status}`);
     }
-    showToast(`⚡ Dispatched parallel builds for ${waitingPkgs.length} apps!`, 'success');
-    await refreshStatus();
+    showToast(`⚡ Submitted builds for ${waitingPkgs.length} apps!`, 'success');
+    await loadStatus();
     openTerminalAndConnect();
   } catch (err) {
-    showToast(`Failed to dispatch parallel builds: ${err.message}`, 'error');
+    showToast(`Failed to submit builds: ${err.message}`, 'error');
   } finally {
     if (btn && origBtnText) {
       btn.disabled = false;
@@ -6433,33 +6366,23 @@ async function resetPipelineLock() {
       state.status.active_packages = [];
     }
     renderStatus(state.status || { is_running: false });
-    await refreshStatus();
+    await loadStatus();
     await loadConfig();
   } catch (err) {
     showToast(`Failed to reset locks: ${err.message}`, 'error');
   }
 }
 
-async function runSingleAppPatch(pkg, skipPrompt = false) {
-  if (!skipPrompt) {
-    const app = state.configuredApps.find(a => (a.package || a.package_name) === pkg);
-    const hasBaseApk = Boolean(app && (app.base_apk_url || (app.options && app.options.base_apk_url)));
-    const verInfo = app ? getAppVersionInfo(app) : null;
-    const isUnlisted = pkg.includes('instaprime') || pkg.includes('mod') || (verInfo && !verInfo.targetVer && !verInfo.currentVer);
-
-    if (isUnlisted && !hasBaseApk) {
-      openBaseApkPromptModal(pkg);
-      return;
-    }
-  }
-
+async function runSingleAppPatch(pkg) {
+  // Version metadata may be empty just after saving. Let the pipeline resolve
+  // the configured source, including automatic acquisition on the first run.
   try {
     const res = await fetch(`/api/run/${encodeURIComponent(pkg)}`, { method: 'POST' });
     if (res.status === 409) {
       const errData = await res.json().catch(() => ({}));
       showToast(errData.message || `A build execution for ${pkg} is already in progress!`, 'warning');
       openTerminalAndConnect();
-      await refreshStatus();
+      await loadStatus();
       return;
     }
     if (!res.ok) throw new Error(`Run trigger returned ${res.status}`);
@@ -6687,6 +6610,9 @@ function renderSettings(settings) {
 
   // 1. System & Build Configuration
   const selArch = document.getElementById('setting-arch');
+
+  if (selArch && !selArch.querySelector('option[value="universal"]'))
+    selArch.add(new Option('Universal', 'universal'));
   if (selArch && sys.architecture) selArch.value = sys.architecture;
 
   const inpTz = document.getElementById('setting-timezone');
@@ -7337,7 +7263,6 @@ async function triggerPipelineRun() {
 
 function openTerminalAndConnect() {
   switchTab('pipeline');
-  loadPipelineViewLogs();
 }
 
 function openTerminalModal() {
@@ -7376,13 +7301,7 @@ function connectSseStream() {
   const triggerBadge = document.getElementById('pipeline-target-badge') || document.getElementById('term-trigger-badge');
   const stopBtn = document.getElementById('btn-term-stop');
   setTerminalReportVisible(false);
-  if (stopBtn) {
-    stopBtn.style.display = 'inline-flex';
-    stopBtn.disabled = false;
-    stopBtn.className = 'btn btn-danger btn-sm';
-    stopBtn.dataset.mode = 'stop';
-    stopBtn.innerHTML = '<span class="material-symbols-rounded">stop_circle</span><span>Stop</span>';
-  }
+  if (stopBtn) stopBtn.disabled = false;
   if (badge) {
     badge.className = 'badge badge-pulse badge-info';
     badge.textContent = 'Streaming';
@@ -7410,7 +7329,7 @@ function connectSseStream() {
   es.addEventListener('complete', (event) => {
     const stopBtn = document.getElementById('btn-term-stop');
     if (stopBtn) {
-      stopBtn.style.display = 'none';
+      stopBtn.disabled = true;
     }
     setTerminalReportVisible(true);
     const triggerBadge = document.getElementById('term-trigger-badge');
@@ -7449,7 +7368,7 @@ function connectSseStream() {
         }
         const stopBtn = document.getElementById('btn-term-stop');
         if (stopBtn) {
-          stopBtn.style.display = 'none';
+          stopBtn.disabled = true;
         }
         setTerminalReportVisible(true);
       }
@@ -7459,39 +7378,27 @@ function connectSseStream() {
 
 async function stopRunningPipeline() {
   const btn = document.getElementById('btn-term-stop');
-
+  if (btn?.disabled) return;
   if (btn) {
     btn.disabled = true;
-    btn.innerHTML = '<span class="material-symbols-rounded">hourglass_empty</span><span>Stopping...</span>';
+    btn.setAttribute('aria-busy', 'true');
   }
-
   try {
     const res = await fetch('/api/run/stop', { method: 'POST' });
     const data = await res.json().catch(() => ({}));
-
-    if (res.ok) {
-      showToast('Pipeline stopped', 'info');
-      if (btn) btn.style.display = 'none';
-      const badge = document.getElementById('term-status-badge');
-      if (badge) {
-        badge.className = 'badge badge-danger';
-        badge.textContent = 'Stopped';
-      }
-      await loadAllData();
-    } else {
-      const errorMsg = data.message || (typeof data.detail === 'string' ? data.detail : (data.detail?.message || 'Failed to stop'));
-      showToast(`Stop request: ${errorMsg}`, 'warning');
-      if (btn) {
-        btn.disabled = false;
-        btn.innerHTML = '<span class="material-symbols-rounded">stop_circle</span><span>Stop</span>';
-      }
+    if (!res.ok) {
+      throw new Error(data.message || data.detail?.message || data.detail || 'Failed to stop');
     }
+    showToast('Pipeline stopped', 'info');
+    await loadAllData();
   } catch (err) {
-    showToast(`Failed to stop pipeline: ${err.message}`, 'error');
+    showToast('Failed to stop pipeline: ' + err.message, 'error');
+  } finally {
     if (btn) {
-      btn.disabled = false;
-      btn.innerHTML = '<span class="material-symbols-rounded">stop_circle</span><span>Stop</span>';
+      btn.removeAttribute('aria-busy');
+      btn.disabled = !state.status?.is_running;
     }
+    await loadPipelineViewLogs();
   }
 }
 
@@ -7558,62 +7465,55 @@ function appendTerminalLine(text) {
 
 let pipelinePollerTimer = null;
 
+let pipelineLogRequest = 0;
+
+function pipelineLogContext(data, status) {
+  const running = Boolean(data.is_running ?? status?.is_running);
+  // A previous summary can accompany live lines on older servers.
+  const active = data.active_run || data.active_lock ||
+    (data.run_info?.status === 'running' ? data.run_info : null);
+  const run = running
+    ? active || status?.active_run || status?.active_lock
+    : data.run_info || status?.last_run;
+  const raw = running && data.active_packages?.length ? data.active_packages
+    : run ? [run.package] : running ? status?.active_packages || [] : [];
+  const packages = [...new Set(raw.flatMap(pkg => (pkg || '').split(',')).map(pkg => pkg.trim()).filter(Boolean))];
+  const names = packages.map(getAppDisplayName);
+  const target = names.length > 1 ? names.length + ' targets'
+    : names.length ? 'Target: ' + names[0] : run ? 'All Targets' : '';
+  return { running, run, target, packages, names };
+}
+
 async function loadPipelineViewLogs() {
-  const statusBadge = document.getElementById('pipeline-status-badge') || document.getElementById('term-status-badge');
-  const stopBtn = document.getElementById('btn-term-stop');
-
-  const isRunning = Boolean(state.status?.is_running || (state.activePackages && state.activePackages.length > 0));
-
-  if (isRunning) {
-    if (statusBadge) {
-      statusBadge.className = 'badge badge-pulse badge-info';
-      const activeCount = (state.activePackages || []).length;
-      statusBadge.textContent = activeCount > 1 ? `● Building (${activeCount} apps in parallel)` : '● Building Live';
-    }
-    if (stopBtn) stopBtn.style.display = 'inline-flex';
-    if (!pipelinePollerTimer) {
-      pipelinePollerTimer = setInterval(async () => {
-        if (state.currentTab !== 'pipeline') return;
-        await loadStatus();
-        if (!state.status?.is_running && (!state.activePackages || state.activePackages.length === 0)) {
-          clearInterval(pipelinePollerTimer);
-          pipelinePollerTimer = null;
-        }
-        await fetchAndRenderLogs();
-      }, 2500);
-    }
-  } else {
-    if (pipelinePollerTimer) {
-      clearInterval(pipelinePollerTimer);
-      pipelinePollerTimer = null;
-    }
-    if (stopBtn) stopBtn.style.display = 'none';
-  }
-
   await fetchAndRenderLogs();
 }
 
 async function fetchAndRenderLogs() {
+  const request = ++pipelineLogRequest;
+  let live = Boolean(state.status?.is_running);
   const output = document.getElementById('terminal-stream-log');
   const statusBadge = document.getElementById('pipeline-status-badge') || document.getElementById('term-status-badge');
   const targetBadge = document.getElementById('pipeline-target-badge') || document.getElementById('term-trigger-badge');
   const durBadge = document.getElementById('pipeline-duration-badge');
+  const stop = document.getElementById('btn-term-stop');
+  const start = document.getElementById('btn-pipeline-run');
 
   try {
     const res = await fetch(`/api/run/logs?_t=${Date.now()}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-
-    const lastRun = data.run_info || state.status?.last_run;
-    const isRunning = Boolean(data.is_running || state.status?.is_running || (state.activePackages && state.activePackages.length > 0));
+    if (request !== pipelineLogRequest) return;
+    const { running: isRunning, run: lastRun, target, packages, names } = pipelineLogContext(data, state.status);
+    live = isRunning;
+    if (stop && !stop.hasAttribute('aria-busy')) stop.disabled = !isRunning;
+    if (start) start.disabled = isRunning;
     const isSuccess = !isRunning && ((lastRun?.status === 'success') || (data.status === 'success'));
     const isFailed = !isRunning && ((lastRun?.status === 'failed') || (data.status === 'failed'));
 
     if (statusBadge) {
       if (isRunning) {
         statusBadge.className = 'badge badge-pulse badge-info';
-        const activeCount = (state.activePackages || []).length;
-        statusBadge.textContent = activeCount > 1 ? `● Building (${activeCount} apps in parallel)` : '● Building Live';
+        statusBadge.textContent = '● Building Live';
       } else if (isSuccess) {
         statusBadge.className = 'badge badge-success';
         statusBadge.textContent = '● Completed';
@@ -7626,18 +7526,10 @@ async function fetchAndRenderLogs() {
       }
     }
 
-    if (targetBadge && (lastRun || data.active_lock)) {
-      targetBadge.style.display = 'inline-flex';
-      const activeCount = (state.activePackages || []).length;
-      if (isRunning && activeCount > 1) {
-        targetBadge.textContent = `${activeCount} Parallel Targets`;
-      } else {
-        const pkg = data.active_lock?.package || lastRun?.package;
-        const src = data.active_lock?.source || lastRun?.source;
-        targetBadge.textContent = pkg ? `Target: ${pkg}` : (src ? `Source: ${src}` : 'All Targets');
-      }
-    } else if (targetBadge) {
-      targetBadge.style.display = 'none';
+    if (targetBadge) {
+      targetBadge.textContent = target;
+      targetBadge.style.display = target ? 'block' : 'none';
+      targetBadge.title = packages.map((pkg, i) => names[i] + ' (' + pkg + ')').join('\n');
     }
 
     if (durBadge && lastRun && !isRunning) {
@@ -7651,6 +7543,7 @@ async function fetchAndRenderLogs() {
     const lines = data.lines || [];
     if (output) {
       output.innerHTML = '';
+      lastTerminalAppendedLine = '';
       if (lines.length === 0) {
         appendTerminalLine('[*] No previous pipeline execution logs found.');
         appendTerminalLine('[*] Click "Run Pipeline" to trigger a build and stream live execution logs.');
@@ -7661,6 +7554,7 @@ async function fetchAndRenderLogs() {
       }
     }
   } catch (err) {
+    if (request !== pipelineLogRequest) return;
     console.error('Failed to load pipeline view logs:', err);
     if (statusBadge) {
       statusBadge.className = 'badge badge-danger';
@@ -7668,6 +7562,18 @@ async function fetchAndRenderLogs() {
     }
     if (output) {
       appendTerminalLine(`[✗] Could not load execution log: ${err.message}`);
+    }
+  } finally {
+    if (request === pipelineLogRequest) {
+      clearTimeout(pipelinePollerTimer);
+      pipelinePollerTimer = null;
+      if (state.activeTab === 'pipeline' && live) {
+        pipelinePollerTimer = setTimeout(async () => {
+          if (state.activeTab !== 'pipeline') return;
+          await loadStatus();
+          await fetchAndRenderLogs();
+        }, 2500);
+      }
     }
   }
 }
@@ -7690,7 +7596,7 @@ async function openLastRunLogModal() {
   openTerminalModal();
   const stopBtn = document.getElementById('btn-term-stop');
   if (stopBtn) {
-    stopBtn.style.display = 'none';
+    stopBtn.disabled = true;
   }
   setTerminalReportVisible(true);
   const triggerBadge = document.getElementById('term-trigger-badge');
@@ -7956,7 +7862,7 @@ function setTerminalReportVisible(visible) {
 // ---------------------------------------------------------------------------
 // Client-Side Live Morphe Catalog Fetcher
 // ---------------------------------------------------------------------------
-async function fetchMorpheCatalog(force = false) {
+async function fetchMorpheCatalog(force = false, refreshRemote = force) {
   if (force) {
     morpheCatalogData = null;
     rawBundlesData = [];
@@ -7995,7 +7901,7 @@ async function fetchMorpheCatalog(force = false) {
     try {
     let res;
     try {
-      res = await fetch(`/api/catalog${force ? '?refresh=true' : ''}`);
+      res = await fetch(`/api/catalog${refreshRemote ? '?refresh=true' : ''}`);
       if (!res.ok) throw new Error(`API catalog HTTP ${res.status}`);
     } catch (apiErr) {
       console.warn('Local catalog API unavailable, falling back to remote Morphe catalog:', apiErr);
@@ -8115,6 +8021,7 @@ async function fetchMorpheCatalog(force = false) {
         app.patches_by_repo[rUrl].push({
           name: patchObj.name,
           description: patchObj.description || '',
+          recommended: patchObj.default ?? patchObj.use,
           default: isDefault,
           use: isDefault,
           isUniversal: isUniv,
@@ -8308,7 +8215,7 @@ async function loadSuggestedReposForPackage(pkg) {
     : [];
 
   // Guarantee official Morphe repo is suggested for all Morphe default apps
-  if (Object.keys(MORPHE_DEFAULT_APPS).includes(pkg)) {
+  {
     if (!state.wizard.suggestedRepos.some(r => r.repo_url === MORPHE_OFFICIAL_REPO_URL)) {
       state.wizard.suggestedRepos.unshift({
         repo_url: MORPHE_OFFICIAL_REPO_URL,
@@ -8359,7 +8266,7 @@ async function loadSuggestedReposForPackage(pkg) {
   } else {
     state.wizard.suggestedRepos.forEach(repo => {
       addedUrls.add(repo.repo_url);
-      const isChecked = hasPreviousSelection ? previouslySelected.has(repo.repo_url) : true;
+      const isChecked = hasPreviousSelection ? previouslySelected.has(repo.repo_url) : mfRepoKey(repo.repo_url) === mfRepoKey(MORPHE_OFFICIAL_REPO_URL);
       if (!hasPreviousSelection && isChecked) {
         state.wizard.repos.add(repo.repo_url);
       }
@@ -8397,7 +8304,7 @@ async function loadSuggestedReposForPackage(pkg) {
     addedUrls.add(gUrl);
     const isChecked = hasPreviousSelection
       ? previouslySelected.has(gUrl)
-      : (state.wizard.suggestedRepos.length === 0);
+      : false;
     if (!hasPreviousSelection && isChecked) state.wizard.repos.add(gUrl);
     const item = createRepoCheckboxElement(gUrl, cleanRepoSlug(gUrl), 'Repository', isChecked, () => {
       updateWizMasterCheckboxes();
@@ -9028,9 +8935,9 @@ function renderAliasRow(isWizard, aliasItem = null) {
   let activeRepos = [];
   if (isWizard) {
     const selected = Array.from(state.wizard.repos);
-    activeRepos = selected.length > 0 ? selected : state.globalRepos;
+    activeRepos = selected.length > 0 ? selected : [MORPHE_OFFICIAL_REPO_URL];
   } else {
-    activeRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos;
+    activeRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : [MORPHE_OFFICIAL_REPO_URL];
   }
 
   let owners = activeRepos.map(extractRepoOwner).filter(Boolean);
@@ -9254,8 +9161,8 @@ async function handleSeeAvailablePatches(isWizard, force = false) {
 
   const selectedRepos = isWizard
     ? Array.from(state.wizard.repos)
-    : (state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos);
-  const activeRepos = selectedRepos.length > 0 ? selectedRepos : state.globalRepos;
+    : (state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : [MORPHE_OFFICIAL_REPO_URL]);
+  const activeRepos = selectedRepos.length > 0 ? selectedRepos : [MORPHE_OFFICIAL_REPO_URL];
 
   // Open the centered verbose progress & log modal
   openPatchFetchModal(pkg);
@@ -9393,7 +9300,7 @@ async function loadWizardPatches() {
   }
 
   const selectedRepos = Array.from(state.wizard.repos);
-  const activeRepos = selectedRepos.length > 0 ? selectedRepos : state.globalRepos;
+  const activeRepos = selectedRepos.length > 0 ? selectedRepos : [MORPHE_OFFICIAL_REPO_URL];
 
   let [existingOptions, catalog] = await Promise.all([
     fetchAppOptions(pkg),
@@ -9675,7 +9582,7 @@ function switchEditTab(tabName) {
   document.getElementById('edit-tab-content-rules')?.classList.toggle('hidden', tabName !== 'rules');
 
   if (tabName === 'patches') {
-    const currentActiveRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos;
+    const currentActiveRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : [MORPHE_OFFICIAL_REPO_URL];
     const currentOwners = currentActiveRepos.map(extractRepoOwner);
     const existingLoadedOwners = Object.keys(state.editApp.repoPatches);
     const needsReload = currentOwners.some(o => !existingLoadedOwners.includes(o)) ||
@@ -9950,7 +9857,7 @@ async function loadEditAppPatches() {
     listEl.innerHTML = `<div style="text-align: center; padding: 28px; color: var(--text-dim);"><span class="material-symbols-rounded" style="animation: spin 1s infinite linear;">sync</span> Loading options and patch catalog...</div>`;
   }
 
-  const activeRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos;
+  const activeRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : [MORPHE_OFFICIAL_REPO_URL];
 
   let [existingOptions, catalog] = await Promise.all([
     fetchAppOptions(pkg),
@@ -10612,7 +10519,7 @@ function matchCatalogAppByFilename(filename, catalog) {
       pkg: meta.suggestedPkg,
       name: catalog[meta.suggestedPkg].name || meta.suggestedPkg,
       iconUrl: catalog[meta.suggestedPkg].icon_url,
-      repos: catalog[meta.suggestedPkg].supported_repos || []
+      repos: [MORPHE_OFFICIAL_REPO_URL]
     };
   }
 
@@ -10628,7 +10535,7 @@ function matchCatalogAppByFilename(filename, catalog) {
         pkg,
         name: item.name || pkg,
         iconUrl: item.icon_url,
-        repos: item.supported_repos || []
+        repos: [MORPHE_OFFICIAL_REPO_URL]
       };
     }
   }
@@ -10994,7 +10901,7 @@ async function submitQuickUploadAndPatch() {
         package_name: pkg,
         name: catItem?.name || pkg,
         enabled: true,
-        repos: catItem?.supported_repos || ['MorpheApp/morphe-patches'],
+        repos: [MORPHE_OFFICIAL_REPO_URL],
         options: isUrlMode ? { base_apk_url: currentQuickUploadUrl } : {}
       };
       state.configuredApps.push(appConfig);
@@ -11057,3 +10964,117 @@ window.detectQuickUploadUrl = detectQuickUploadUrl;
 
 
 
+
+// The official catalog can advertise an app without listing any patch names.
+// Merge only this package's connected sources, including unchecked options.
+function mfMergeLocalPatches(bundles, options) {
+  for (const bundle of bundles) {
+    const saved = options[bundle.bundleRepo]?.patches || {};
+    const patches = [...(bundle.patches || [])];
+    const names = new Set(patches.map(p => p.name));
+    for (const [name, cfg] of Object.entries(saved)) {
+      if (!name || names.has(name) || !cfg || typeof cfg !== 'object') continue;
+      patches.push({
+        name, description: cfg.description || 'From local patch options',
+        isUniversal: determinePatchScope(name, cfg) === 'universal'
+      });
+    }
+    bundle.patches = patches;
+  }
+}
+
+async function mfReadOptions(pkg, bundles, configured) {
+  if (!state.config?.supports_patch_files) {
+    const options = state.configuredApps.find(a => (a.package || a.package_name) === pkg)?.options || {};
+    return Object.fromEntries(bundles.map(b => [b.bundleRepo,
+      options[b.bundleRepo] || options[cleanRepoSlug(b.bundleRepo)] || options[extractRepoOwner(b.bundleRepo)] || {}]));
+  }
+  const response = await fetch('/api/options/' + encodeURIComponent(pkg), {cache:'no-store'});
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  const files = (await response.json()).files;
+  const result = Object.create(null);
+  const active = new Set(configured.map(mfRepoKey));
+  for (const b of bundles) {
+    if (!active.has(mfRepoKey(b.bundleRepo))) continue;
+    const owner = extractRepoOwner(b.bundleRepo).toLowerCase();
+    const file = files[Object.keys(files).find(key => key.toLowerCase() === owner)];
+    if (file) result[b.bundleRepo] = file;
+  }
+  return result;
+}
+
+function mfClearUniversal() {
+  for (const p of currentManagePatchesState.values()) if (p.isUniversal) p.enabled = false;
+  renderActiveAppliedPatches();
+  renderManageAvailableBundles();
+  updateManageSummaryStatus();
+}
+
+function mfClearProvision() {
+  document.querySelectorAll('#prov-patches-container input[data-universal="true"]')
+    .forEach(cb => { cb.checked = false; });
+}
+
+async function mfSaveOptions(pkg, items, bundles, target_arch, enabled) {
+  const patches = Array.from(items.values(), p => ({
+    name:p.name, repo:p.repo, enabled:Boolean(p.enabled),
+    universal:Boolean(p.isUniversal), options:p.options
+  }));
+  const connected_repos = bundles.map(b => b.bundleRepo).filter(Boolean);
+  const res = await fetch('/api/catalog/provision', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({package:pkg, editing:true, patches, connected_repos, target_arch, enabled})
+  });
+  if (!res.ok) throw new Error((await res.json()).error || 'HTTP ' + res.status);
+}
+
+function mfRepoKey(url) {
+  return formatRepoUrl(url).toLowerCase();
+}
+
+function mfConnected(pkg) {
+  const app = state.configuredApps?.find(a => (a.package || a.package_name) === pkg);
+  return app?.repos?.length ? app.repos : [MORPHE_OFFICIAL_REPO_URL];
+}
+
+function mfBundles(pkg, urls = mfConnected(pkg)) {
+  const catalog = getCompatiblePatchesForPackage(pkg);
+  const sources = new Map();
+  for (const raw of urls) {
+    const url = formatRepoUrl(raw);
+    if (!url || sources.has(mfRepoKey(url))) continue;
+    const match = catalog.find(b => mfRepoKey(b.bundleRepo) === mfRepoKey(url));
+    sources.set(mfRepoKey(url), {...(match || {
+      bundleName:cleanRepoSlug(url), bundleAuthor:extractRepoOwner(url), patches:[]
+    }), bundleRepo:url});
+  }
+  return [...sources.values()];
+}
+
+function mfUpdateDrawerSources(urls) {
+  const pkg = currentDrawerPkg;
+  const app = state.configuredApps.find(a => (a.package || a.package_name) === pkg);
+  if (!app) return;
+  const next = mfBundles(pkg, urls.length ? urls : [MORPHE_OFFICIAL_REPO_URL]);
+  const keep = new Set(next.map(b => b.bundleRepo));
+  for (const [k,p] of currentDrawerPatchesState) {
+    if (!keep.has(p.repo)) currentDrawerPatchesState.delete(k);
+  }
+  for (const b of next) {
+    for (const p of b.patches) {
+      const key = p.name + '@@' + b.bundleRepo;
+      if (!currentDrawerPatchesState.has(key)) {
+        currentDrawerPatchesState.set(key, {key, name:p.name, repo:b.bundleRepo,
+          owner:b.bundleName, recommended:p.recommended, desc:p.description || '', targetVersion:p.targetVersion,
+          isUniversal:!!p.isUniversal, enabled:!!p.default && !p.isUniversal,
+          optionDefinitions:p.options || [], options:{}});
+      }
+    }
+  }
+  currentDrawerBundles = next;
+  renderDrawerBody(app);
+  if (currentDrawerSubtab === 'patches') {
+    renderDrawerActivePatches();
+    renderDrawerAvailableBundles();
+  }
+}

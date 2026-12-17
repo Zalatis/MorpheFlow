@@ -250,17 +250,12 @@ test('Bundle & Patch Priority: App-specific patches and default options are prio
   assert.equal(patches[4].name, 'Disable Play Store updates');
 });
 
-test('Morphe Desktop CLI v1.20.0+: Validates bytecode-mode and isolated scratch directory flags', () => {
-  const jarPath = 'tools/morphe.jar';
-  assert.ok(fs.existsSync(jarPath), 'tools/morphe.jar must exist');
-
-  // Verify Morphe Desktop version report
-  const javaBin = fs.existsSync('/opt/homebrew/opt/openjdk/bin/java')
-    ? '/opt/homebrew/opt/openjdk/bin/java'
-    : 'java';
-
-  const output = execSync(`${javaBin} -jar ${jarPath} -V`, { encoding: 'utf8' });
-  assert.ok(output.includes('1.20.0'), `Morphe Desktop JAR must be v1.20.0+, got: ${output.trim()}`);
+test('Morphe Desktop packaging includes HTTP and a verified fallback', () => {
+  const docker = fs.readFileSync('Dockerfile', 'utf8');
+  assert.match(docker, /java\.net\.http/);
+  const digest = docker.match(/([a-f0-9]{64})  .*morphe-desktop-/)[1];
+  assert.ok(fs.readFileSync('scripts/desktop.py', 'utf8').includes(digest));
+  assert.ok(docker.includes('sha256sum -c'));
 });
 
 test('Universal vs App-Matched Patches: Visual separator components in CSS and HTML', () => {
