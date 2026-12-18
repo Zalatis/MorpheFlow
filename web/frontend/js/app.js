@@ -2111,9 +2111,9 @@ function renderOverview() {
       </a>
     `;
 
-    const iconHtml = iconUrl
-      ? `<img src="${iconUrl}" width="44" height="44" alt="" style="width: 44px; height: 44px; border-radius: var(--radius-sm); object-fit: cover;" onerror="this.onerror=null; this.parentElement.innerHTML='<span style=\'font-weight: 600; font-size: 1rem; color: var(--text-muted);\'>${escapeHtml(friendlyName.charAt(0))}</span>'">`
-      : `<span style="font-weight: 600; font-size: 1rem; color: var(--text-muted);">${escapeHtml(friendlyName.charAt(0))}</span>`;
+    const iconHtml = `
+      ${iconUrl ? `<img src="${escapeHtml(iconUrl)}" alt="" onerror="this.remove()">` : ''}
+      <span class="overview-icon-initial">${escapeHtml(friendlyName.charAt(0))}</span>`;
 
     const activePackages = state.activePackages || [];
     const isAppRunning = activePackages.includes(pkg) || (Boolean(state.status?.is_running) && activePackages.length === 0);
@@ -5740,10 +5740,31 @@ async function loadKeystoreStatus() {
   const btnReset = document.getElementById('btn-reset-keystore');
 
   try {
-    const res = await fetch(`/api/settings/keystore?_t=${Date.now()}`);
-    if (!res.ok) return;
+    const res = await fetch(`/api/settings/keystore?_t=${Date.now()}`, {cache: 'no-store'});
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     state.keystore = data;
+    if (data.read_only) {
+      for (const id of ['btn-import-keystore', 'btn-download-keystore', 'btn-reset-keystore']) {
+        const button = document.getElementById(id);
+        if (button) button.style.display = 'none';
+      }
+      const sources = {
+        persistent: 'Persistent MorpheFlow keystore',
+        legacy: 'Legacy AutoMorph keystore',
+        external: 'Configured keystore',
+        custom: 'Custom keystore'
+      };
+      if (badge) badge.textContent = {present:'File found', missing:'Missing', pending:'Pending'}[data.status];
+      if (desc) {
+        if (data.status === 'missing') desc.textContent = 'The configured keystore file is missing. Check the NAS volume and signing configuration before building.';
+        else if (data.status === 'pending') desc.textContent = data.type === 'environment'
+          ? 'The next build will restore the keystore from the environment.'
+          : 'The next build will generate a new keystore. Restore your original key first if you already distribute signed APKs.';
+        else desc.textContent = sources[data.type] + ' detected. Signing keys are managed on the server.';
+      }
+      return;
+    }
 
     if (badge) {
       badge.textContent = data.has_custom ? 'Custom Key' : 'Deterministic Key';
@@ -5768,6 +5789,8 @@ async function loadKeystoreStatus() {
       btnReset.style.display = data.has_custom ? 'inline-flex' : 'none';
     }
   } catch (err) {
+    if (badge) badge.textContent = 'Unavailable';
+    if (desc) desc.textContent = 'Could not load keystore status.';
     console.warn('Could not load keystore status:', err);
   }
 }

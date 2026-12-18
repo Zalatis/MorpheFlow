@@ -297,3 +297,23 @@ class PortalTests(unittest.TestCase):
             self.assertEqual(self.client.post(api, json={**payload, "apps": apps}).status_code, 400)
         self.assertEqual(self.client.post(api, json=payload, headers={"Origin": "https://other.invalid"}).status_code, 403)
         self.assertEqual(self.client.get(api).json(), [])
+
+    def test_self_hosted_keystore_status_is_read_only(self):
+        import os
+        url = "/api/settings/keystore?_t=1797607348672"
+        key = self.data / "morpheflow.keystore"
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.client.get(url).json()["status"], "pending")
+            self.assertFalse(key.exists())
+            os.environ["AUTOMORPH_KEYSTORE_BASE64"] = "private-value"
+            self.assertEqual(self.client.get(url).json()["type"], "environment")
+            self.assertFalse(key.exists())
+            key.write_bytes(b"fixture")
+            self.assertEqual(self.client.get(url).json(), {
+                "type": "persistent", "status": "present", "read_only": True, "has_custom": False,
+            })
+            os.environ["MORPHEFLOW_KEYSTORE_PATH"] = str(self.root / "private-name")
+            response = self.client.get(url)
+            self.assertEqual(response.json()["status"], "missing")
+            self.assertNotIn("private", response.text)
+            self.assertEqual(key.read_bytes(), b"fixture")

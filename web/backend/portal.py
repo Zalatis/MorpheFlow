@@ -6,6 +6,7 @@ import os
 import re
 from functools import lru_cache
 from html import escape
+from pathlib import Path
 from zipfile import ZipFile
 from threading import Lock
 from time import monotonic
@@ -30,6 +31,28 @@ logger = logging.getLogger(__name__)
 OFFICIAL_REPO = "https://github.com/MorpheApp/morphe-patches"
 PATH = "/api/catalog/provision"
 lock = Lock()
+
+
+@router.get("/api/settings/keystore")
+def keystore_status():
+    """Report the signing source without reading, restoring or generating private keys."""
+    def status(source, state):
+        return {"read_only": True, "type": source, "status": state,
+                "has_custom": source in ("external", "custom")}
+
+    # Follow the same precedence as Morphe._resolve_keystore.
+    explicit = os.getenv("MORPHEFLOW_KEYSTORE_PATH") or os.getenv("AUTOMORPH_KEYSTORE_PATH")
+    if explicit:
+        return status("external", "present" if Path(explicit).is_file() else "missing")
+    for filename, source in (("morpheflow.keystore", "persistent"), ("automorph.keystore", "legacy")):
+        if (config.DATA_DIR / filename).is_file():
+            return status(source, "present")
+    if os.getenv("MORPHEFLOW_KEYSTORE_BASE64") or os.getenv("AUTOMORPH_KEYSTORE_BASE64"):
+        return status("environment", "pending")
+    custom_dir = config.PROJECT_ROOT / "tools" / "morphe-data"
+    if any((custom_dir / name).is_file() for name in ("morphe.keystore", "Morphe.keystore")):
+        return status("custom", "present")
+    return status("generated", "pending")
 
 
 class Patch(BaseModel):
