@@ -909,10 +909,13 @@ class Morphe:
             for block in data:
                 block = self.sanitize_bundle(block)
                 sha = block.get("meta", {}).get("sha256")
-                if sha in seen_shas:
+                # Catalog-provisioned options may not have a CLI-generated checksum yet.
+                # Missing hashes are not evidence that two distinct repositories are duplicates.
+                if sha and sha in seen_shas:
                     logger.info(f"    [!] Skipping duplicate bundle (sha256={sha}) from {owner}")
                     continue
-                seen_shas.add(sha)
+                if sha:
+                    seen_shas.add(sha)
                 merged_bundles.append(block)  # keep meta + patches exactly as generated
 
         with open(output, "w", encoding="utf-8") as f:

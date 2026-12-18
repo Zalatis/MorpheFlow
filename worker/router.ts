@@ -26,6 +26,7 @@ import {
   timingSafeEqual,
   applySecurityHeaders,
 } from './auth';
+import { buildProvisionConfig } from './provision';
 import { APP_VERSION, APP_BRANCH, APP_COMMIT, APP_USER_AGENT } from './version';
 
 export function json(data: any, status = 200, headers: Record<string, string> = {}): Response {
@@ -444,29 +445,37 @@ async function probeSource(
 
   if (normType === 'apkmirror') {
     try {
-      const apiResp = await fetch('https://www.apkmirror.com/wp-json/apkm/v1/app_exists/', {
-        method: 'POST',
-        headers: {
-          Authorization: 'Basic YXBpLWFwa3VwZGF0ZXI6cm01cmNmcnVVakt5MDRzTXB5TVBKWFc4',
-          'User-Agent': 'Obtainium/1.0.0 (+https://github.com/ImranR98/Obtainium)',
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: `pnames=${encodeURIComponent(pkg)}`,
-      });
-      if (apiResp.ok) {
-        const data = (await apiResp.json()) as any;
-        const appData = data?.data?.[pkg];
-        if (appData && appData.exists) {
-          const ver = appData.release?.version || null;
-          const link = appData.app?.link ? `https://www.apkmirror.com${appData.app.link}` : null;
-          return {
-            ok: true,
-            type: 'apkmirror',
-            package: pkg,
-            version: ver,
-            download_url: link,
-            status_text: `Verified: Available on APKMirror${ver ? ` (v${ver})` : ''}`,
-          };
+      // Optional API authentication is supplied as a Worker secret, never committed.
+      if (env?.APKMIRROR_BASIC_AUTH?.trim()) {
+        try {
+          const apiResp = await fetch('https://www.apkmirror.com/wp-json/apkm/v1/app_exists/', {
+            method: 'POST',
+            redirect: 'error',
+            headers: {
+              Authorization: env.APKMIRROR_BASIC_AUTH.trim(),
+              'User-Agent': 'Obtainium/1.0.0 (+https://github.com/ImranR98/Obtainium)',
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: `pnames=${encodeURIComponent(pkg)}`,
+          });
+          if (apiResp.ok) {
+            const data = (await apiResp.json()) as any;
+            const appData = data?.data?.[pkg];
+            if (appData && appData.exists) {
+              const ver = appData.release?.version || null;
+              const link = appData.app?.link ? `https://www.apkmirror.com${appData.app.link}` : null;
+              return {
+                ok: true,
+                type: 'apkmirror',
+                package: pkg,
+                version: ver,
+                download_url: link,
+                status_text: `Verified: Available on APKMirror${ver ? ` (v${ver})` : ''}`,
+              };
+            }
+          }
+        } catch {
+          // Fall back to the public search if the optional API is unavailable.
         }
       }
       const webUrl = `https://www.apkmirror.com/?post_type=app_release&searchtype=apk&s=${encodeURIComponent(pkg)}`;
@@ -1766,58 +1775,20 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
     const existing = await storage.getPackage(pkg);
     const appName = body.package_name || body.name || existing?.package_name || pkg;
     
-    // Default repository fallback if none provided
-    const defaultRepo = 'https://github.com/MorpheApp/morphe-patches';
-    const selected = body.editing && Array.isArray(body.connected_repos)
-      ? body.connected_repos : existing?.repos || [];
-    const repos: string[] = [...new Set<string>(selected.map((r: string) => String(r).trim()).filter(Boolean))];
-    if (!repos.length) repos.push(defaultRepo);
-
-    // Build options structure with enabled patches
-    const options: Record<string, any> = existing?.options ? JSON.parse(JSON.stringify(existing.options)) : {};
-    if (Array.isArray(body.patches) && body.patches.length > 0) {
-      for (const p of body.patches) {
-        const pName = typeof p === 'string' ? p.trim() : (p.name || '').trim();
-        if (!pName) continue;
-        const pRepo = (typeof p === 'object' && (p.repo || p.repo_url)) ? String(p.repo || p.repo_url).trim() : repos[0];
-        
-        if (!repos.includes(pRepo)) continue;
-        // Normalize owner from repo slug
-        let owner = 'default';
-        try {
-          const cleanRepo = pRepo.replace(/https?:\/\/github\.com\//, '').replace(/\/+$/, '');
-          const parts = cleanRepo.split('/');
-          owner = parts[0] || 'default';
-        } catch (_) {}
-
-        if (!options[owner]) {
-          options[owner] = {
-            meta: {
-              package: pkg,
-              repo: pRepo,
-            },
-            patches: {},
-          };
-        }
-        if (!options[owner].patches) options[owner].patches = {};
-        options[owner].patches[pName] = { enabled: p.enabled !== false, options: p.options };
-      }
-    }
-    if (['universal', 'arm64-v8a', 'armeabi-v7a'].includes(body.target_arch)) {
-      options.target_arch = body.target_arch;
-    }
-
-    if (body.base_apk_url) {
-      options.base_apk_url = body.base_apk_url;
+    let config: ReturnType<typeof buildProvisionConfig>;
+    try {
+      config = buildProvisionConfig(body, existing);
+    } catch (err) {
+      return json({error: err instanceof Error ? err.message : 'Invalid patch selection'}, 400);
     }
 
     const saved = await storage.savePackage({
       package: pkg,
       package_name: appName,
       enabled: body.enabled ?? existing?.enabled ?? true,
-      repos: repos,
+      repos: config.repos,
       patch_aliases: existing?.patch_aliases || [],
-      options: options,
+      options: config.options,
     });
 
     return json({

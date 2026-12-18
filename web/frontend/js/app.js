@@ -1738,6 +1738,7 @@ function getCompatiblePatchesForPackage(pkg) {
         bundleName: bundle.name || bundle.repo,
         bundleRepo: formatRepoUrl(bundle.source || 'github', bundle.repo || ''),
         author: bundle.author || '',
+        source: bundle.source || 'github',
         stars: bundle.stars || 0,
         patches: matchingPatches
       });
@@ -2914,6 +2915,209 @@ function filterAppsByRepo(repoSlug) {
 // ---------------------------------------------------------------------------
 // Community Store App Details Modal
 // ---------------------------------------------------------------------------
+// A draft is scoped to one app and shared when moving from its details to provisioning.
+// A patch name alone is not unique across community repositories.
+let storePatchDraft = null;
+
+function createStorePatchDraft(pkg) {
+  const app = state.configuredApps.find(a => (a.package || a.package_name) === pkg);
+  const compatible = getCompatiblePatchesForPackage(pkg).filter(b => !b.source || ['github','gitlab'].includes(b.source.toLowerCase()));
+  const connected = app ? mfConnected(pkg).map(repo => formatRepoUrl(repo)) : [];
+  const catalogUrls = [...connected, ...compatible.map(b => b.bundleRepo)];
+  const bundles = mfBundles(pkg, catalogUrls);
+  const official = bundles.find(b => mfRepoKey(b.bundleRepo) === mfRepoKey(MORPHE_OFFICIAL_REPO_URL) && b.patches.some(p => !p.isUniversal));
+  const primary = connected[0] || official?.bundleRepo || bundles.find(b => b.patches.some(p => !p.isUniversal && p.recommended === true))?.bundleRepo || bundles.find(b => b.patches.some(p => !p.isUniversal))?.bundleRepo || bundles[0]?.bundleRepo || '';
+  const items = new Map();
+  const options = Object.fromEntries(bundles.filter(b => connected.some(r => mfRepoKey(r) === mfRepoKey(b.bundleRepo))).map(b => {
+    const candidates = [b.bundleRepo, cleanRepoSlug(b.bundleRepo), extractRepoOwner(b.bundleRepo)].map(key => key.toLowerCase());
+    const key = Object.keys(app?.options || {}).find(k => candidates.includes(k.toLowerCase()));
+    const saved = app?.options?.[key];
+    return [b.bundleRepo, (Array.isArray(saved) ? saved.at(-1) : saved) || {}];
+  }));
+  mfMergeLocalPatches(bundles, options);
+  for (const bundle of bundles) {
+    const repo = bundle.bundleRepo;
+    const isConnected = connected.some(r => mfRepoKey(r) === mfRepoKey(repo));
+    const saved = options[repo]?.patches || {};
+    for (const patch of bundle.patches) {
+      if (!patch.name) continue;
+      const key = JSON.stringify([mfRepoKey(repo), patch.name]);
+      const existing = Object.hasOwn(saved, patch.name) ? saved[patch.name] : undefined;
+      items.set(key, {...patch, key, repo, enabled: existing ? Boolean(existing.enabled) :
+        ((!app ? Boolean(official) && mfRepoKey(repo) === mfRepoKey(official.bundleRepo) && patch.recommended === true : isConnected && !Object.keys(saved).length && Boolean(patch.default)) && !patch.isUniversal),
+        options: existing?.options, isConnected});
+    }
+  }
+  return {pkg, app, primary, connected, bundles, items, saving: false};
+}
+
+function storePatchSelection(draft) {
+  const patches = [...draft.items.values()];
+  const enabled = patches.filter(p => p.enabled);
+  const repos = new Map(draft.connected.map(repo => [mfRepoKey(repo), repo]));
+  for (const p of enabled) repos.set(mfRepoKey(p.repo), p.repo);
+  const selectedRepos = [...repos.values()];
+  const owners = new Map();
+  let conflict = '';
+  for (const repo of selectedRepos) {
+    const owner = extractRepoOwner(repo).toLowerCase();
+    if (owners.has(owner) && mfRepoKey(owners.get(owner)) !== mfRepoKey(repo)) {
+      conflict = `Select patches from only one repository by ${extractRepoOwner(repo)} (the runner uses one options file per owner).`;
+      break;
+    }
+    owners.set(owner, repo);
+  }
+  return {enabled, repos: selectedRepos, conflict, patches: patches.filter(p => repos.has(mfRepoKey(p.repo))).map(p => ({
+    name: p.name, repo: repos.get(mfRepoKey(p.repo)), enabled: p.enabled, universal: Boolean(p.isUniversal), options: p.options
+  }))};
+}
+
+function selectStorePatches(mode, keys = null) {
+  if (!storePatchDraft || storePatchDraft.saving) return;
+  const active = new Set(storePatchSelection(storePatchDraft).repos.map(mfRepoKey));
+  if (!active.size && storePatchDraft.primary) active.add(mfRepoKey(storePatchDraft.primary));
+  for (const p of storePatchDraft.items.values()) {
+    if (keys && !keys.includes(p.key)) continue;
+    // Bulk activation is scoped to selected/primary sources, not every third-party repository.
+    if (!keys && mode !== false && !active.has(mfRepoKey(p.repo))) continue;
+    if (mode === 'recommended') {
+      if (p.recommended !== undefined && p.recommended !== null) p.enabled = p.recommended === true;
+    } else p.enabled = Boolean(mode);
+  }
+  updateStorePatchSelection();
+}
+
+function updateStorePatchSelection() {
+  if (!storePatchDraft) return;
+  const {enabled, repos, conflict} = storePatchSelection(storePatchDraft);
+  for (const prefix of ['store-details', 'prov']) {
+    const container = document.getElementById(`${prefix}-patches-container`);
+    if (container) for (const cb of container.querySelectorAll('input[data-store-patch]')) {
+      const item = storePatchDraft.items.get(cb.dataset.storePatch);
+      if (item) { cb.checked = item.enabled; cb.disabled = storePatchDraft.saving; }
+    }
+    const summary = document.getElementById(`${prefix}-patch-count`);
+    if (summary) summary.textContent = `${enabled.length} / ${storePatchDraft.items.size} selected · ${repos.length} source${repos.length === 1 ? '' : 's'}`;
+    const message = document.getElementById(`${prefix}-patch-warning`);
+    if (message) message.textContent = conflict || (!enabled.length ? 'Select at least one patch to build an APK.' : '');
+  }
+  const button = document.getElementById('btn-confirm-provision');
+  if (button) button.disabled = storePatchDraft.saving || !enabled.length || Boolean(conflict);
+  const detailsButton = document.getElementById('btn-store-details-provision');
+  const patchNowButton = document.getElementById('btn-store-details-patch-now');
+  if (patchNowButton) patchNowButton.disabled = storePatchDraft.saving || !enabled.length || Boolean(conflict);
+  if (detailsButton) detailsButton.disabled = storePatchDraft.saving || (Boolean(storePatchDraft.app) && Boolean(conflict));
+  const primary = enabled.length ? enabled[0].repo : '';
+  const repoInput = document.getElementById('prov-app-repo');
+  if (repoInput) repoInput.value = primary || 'No source selected';
+  const helper = document.getElementById('prov-app-helper');
+  if (helper) helper.textContent = repos.length ? `${repos.length} selected source${repos.length === 1 ? '' : 's'}. Only these repositories will be connected.` : 'Select patches to connect their repositories automatically.';
+  const recVerEl = document.getElementById('prov-app-recommended-ver');
+  const detailsVer = document.getElementById('store-details-rec-ver-badge');
+  const versions = [...new Set(enabled.map(p => p.targetVersion).filter(Boolean))];
+  const recommendedVersion = versions.length === 1 ? `v${String(versions[0]).replace(/^v/, '')}` : (versions.length > 1 ? 'Check selected versions' : 'Latest Compatible');
+  if (recVerEl) recVerEl.textContent = recommendedVersion;
+  if (detailsVer) detailsVer.textContent = recommendedVersion;
+}
+
+function renderStorePatchPicker(prefix) {
+  const container = document.getElementById(`${prefix}-patches-container`);
+  if (!container || !storePatchDraft) return;
+  const draft = storePatchDraft;
+  const groups = draft.bundles.map(b => ({repo:b.bundleRepo, name:b.bundleName,
+    items:[...draft.items.values()].filter(p => mfRepoKey(p.repo) === mfRepoKey(b.bundleRepo))}));
+  const renderGroup = (group, universal, open) => {
+    const items = group.items.filter(p => Boolean(p.isUniversal) === universal);
+    if (!items.length) return '';
+    return `<details class="prov-bundle-accordion store-patch-group" ${open ? 'open' : ''}>
+      <summary class="prov-bundle-header">
+        <span class="prov-bundle-title-col"><span class="prov-bundle-name">${escapeHtml(group.name || cleanRepoSlug(group.repo))}</span></span>
+        <span class="prov-bundle-count">${items.length} Patches</span>
+      </summary>
+      <div class="store-patch-repo">${escapeHtml(cleanRepoSlug(group.repo))}</div>
+      <div class="patch-selection-actions store-bundle-actions" role="group" aria-label="Select patches in this repository">
+        <button type="button" class="btn-micro" data-store-mode="all">All</button>
+        <button type="button" class="btn-micro" data-store-mode="recommended">Recommended</button>
+        <button type="button" class="btn-micro" data-store-mode="none">None</button>
+      </div>
+      <div class="prov-patch-list">
+        ${items.map(p => `<label class="prov-patch-item">
+          <input type="checkbox" data-store-patch="${escapeHtml(p.key)}" ${p.enabled ? 'checked' : ''}>
+          <div class="prov-patch-content">
+            <div class="prov-patch-name"><span>${escapeHtml(p.name)}</span>${p.targetVersion ? `<span class="badge">v${escapeHtml(String(p.targetVersion).replace(/^v/, ''))}</span>` : ''}</div>
+            ${p.description ? `<div class="prov-patch-desc">${escapeHtml(p.description)}</div>` : ''}
+          </div>
+        </label>`).join('')}
+      </div>
+    </details>`;
+  };
+  const appGroups = groups.filter(g => g.items.some(p => !p.isUniversal));
+  const universalGroups = groups.filter(g => g.items.some(p => p.isUniversal));
+  const univPatches = [...draft.items.values()].filter(p => p.isUniversal);
+  container.innerHTML = draft.items.size ? `
+    ${appGroups.length ? `<div class="store-patch-section"><div class="store-patch-heading">App-Specific Patches</div>${appGroups.map((g, i) => renderGroup(g, false, i === 0 || mfRepoKey(g.repo) === mfRepoKey(draft.primary) || g.items.some(p => !p.isUniversal && p.enabled))).join('')}</div>` : ''}
+    ${universalGroups.length ? `<div class="store-patch-section"><div class="store-patch-heading">Universal Patches (${univPatches.length}) · Compatible with All Apps</div><button type="button" class="btn-micro patch-universal-action" onclick="mfClearProvision()">Disable all universal patches</button>${universalGroups.map((g, i) => renderGroup(g, true, !appGroups.length && i === 0)).join('')}</div>` : ''}
+    <div class="store-patch-empty" hidden>No matching patches.</div>` : '<div class="store-patch-empty">No compatible patch definitions available in the catalog. Try syncing the Community Store.</div>';
+  container.onchange = event => {
+    const cb = event.target.closest('input[data-store-patch]');
+    const item = cb && draft.items.get(cb.dataset.storePatch);
+    if (item && draft === storePatchDraft && !draft.saving) { item.enabled = cb.checked; updateStorePatchSelection(); }
+  };
+  container.onclick = event => {
+    const button = event.target.closest('button[data-store-mode]');
+    if (!button || draft !== storePatchDraft) return;
+    const keys = [...button.closest('.store-patch-group').querySelectorAll('input[data-store-patch]')].map(cb => cb.dataset.storePatch);
+    selectStorePatches(button.dataset.storeMode === 'recommended' ? 'recommended' : button.dataset.storeMode === 'all', keys);
+  };
+  const search = document.getElementById(`${prefix}-patch-search`);
+  if (search) search.value = '';
+  updateStorePatchSelection();
+}
+
+function filterStorePatchPicker(prefix, query) {
+  const container = document.getElementById(`${prefix}-patches-container`);
+  if (!container) return;
+  const q = (query || '').trim().toLowerCase();
+  let matches = 0;
+  for (const section of container.querySelectorAll('.store-patch-section')) {
+    let sectionMatches = 0;
+    for (const group of section.querySelectorAll('.store-patch-group')) {
+      let count = 0;
+      const repo = group.querySelector('.store-patch-repo')?.textContent || '';
+      for (const item of group.querySelectorAll('.prov-patch-item')) {
+        const match = !q || `${item.textContent} ${repo}`.toLowerCase().includes(q);
+        item.hidden = !match;
+        if (match) count++;
+      }
+      group.hidden = !count;
+      if (q && count) group.open = true;
+      sectionMatches += count;
+    }
+    section.hidden = !sectionMatches;
+    matches += sectionMatches;
+  }
+  const empty = container.querySelector('.store-patch-empty');
+  if (empty && storePatchDraft?.items.size) empty.hidden = matches > 0;
+}
+
+function renderStoreAppIcon(slot, iconUrl, friendlyName, size) {
+  if (!slot) return;
+  const fallback = () => {
+    const initial = document.createElement('span');
+    initial.className = 'store-app-icon-fallback';
+    initial.textContent = friendlyName.charAt(0);
+    slot.replaceChildren(initial);
+  };
+  if (!iconUrl) { fallback(); return; }
+  const image = document.createElement('img');
+  image.alt = '';
+  image.width = image.height = size;
+  image.className = 'store-app-icon';
+  image.addEventListener('error', fallback, {once: true});
+  slot.replaceChildren(image);
+  image.src = iconUrl;
+}
+
 function openStoreAppDetails(pkg) {
   const modal = document.getElementById('modal-store-details');
   if (!modal) return;
@@ -2925,11 +3129,7 @@ function openStoreAppDetails(pkg) {
 
   // 1. Icon & Header
   const iconSlot = document.getElementById('store-details-icon-slot');
-  if (iconSlot) {
-    iconSlot.innerHTML = iconUrl
-      ? `<img src="${iconUrl}" width="50" height="50" alt="" style="width: 50px; height: 50px; object-fit: cover;" onerror="this.onerror=null; this.parentElement.innerHTML='<span style=\\'font-weight: 700; font-size: 1.25rem; color: var(--text-muted);\\'>${escapeHtml(friendlyName.charAt(0))}</span>'">`
-      : `<span style="font-weight: 700; font-size: 1.25rem; color: var(--text-muted);">${escapeHtml(friendlyName.charAt(0))}</span>`;
-  }
+  renderStoreAppIcon(iconSlot, iconUrl, friendlyName, 50);
 
   const titleEl = document.getElementById('store-details-title');
   const pkgEl = document.getElementById('store-details-pkg');
@@ -2959,82 +3159,9 @@ function openStoreAppDetails(pkg) {
     descEl.textContent = app?.description || 'Verified Android ecosystem application with compatible community patch bundles.';
   }
 
-  // 4. Compatible Patches (App-Specific FIRST, then Universal)
-  const patchContainer = document.getElementById('store-details-patches-container');
-  const patchCountEl = document.getElementById('store-details-patch-count');
-
-  const bundleGroups = getCompatiblePatchesForPackage(pkg);
-  let allAppPatches = [];
-  let allUnivPatches = [];
-
-  for (const group of bundleGroups) {
-    for (const p of (group.patches || [])) {
-      if (p.isUniversal) {
-        allUnivPatches.push({ ...p, bundleRepo: group.bundleRepo, bundleName: group.bundleName });
-      } else {
-        allAppPatches.push({ ...p, bundleRepo: group.bundleRepo, bundleName: group.bundleName });
-      }
-    }
-  }
-
-  const totalPatches = allAppPatches.length + allUnivPatches.length;
-  if (patchCountEl) {
-    patchCountEl.textContent = `${totalPatches} Patches Available`;
-  }
-
-  if (patchContainer) {
-    if (totalPatches === 0) {
-      patchContainer.innerHTML = `
-        <div style="text-align: center; padding: 1.5rem; color: var(--text-muted); font-size: 0.8125rem;">
-          Standard Morphe bytecode optimization patches will be applied during provisioning.
-        </div>
-      `;
-    } else {
-      const renderPatchItem = (p) => `
-        <div style="display: flex; align-items: flex-start; gap: 0.5rem; padding: 0.35rem 0.5rem; background: var(--surface-raised); border-radius: var(--radius-xs); border: 1px solid var(--border-hairline);">
-          <div style="flex: 1; min-width: 0;">
-            <div style="font-size: 0.75rem; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 0.375rem; flex-wrap: wrap;">
-              <span>${escapeHtml(p.name)}</span>
-              ${p.isUniversal ? `<span class="badge badge-accent" style="font-size: 0.5625rem; font-weight: 700; text-transform: uppercase;">Universal</span>` : ''}
-              ${p.targetVersion ? `<span class="badge" style="font-size: 0.5625rem;">v${escapeHtml(p.targetVersion)}</span>` : ''}
-            </div>
-            <div style="font-size: 0.6875rem; color: var(--text-secondary); line-height: 1.3; margin-top: 0.125rem;">${escapeHtml(p.description || 'Optimizes application bytecode.')}</div>
-          </div>
-          <span class="badge" style="font-size: 0.5625rem; flex-shrink: 0;">${escapeHtml(cleanRepoSlug(p.bundleRepo || p.bundleName))}</span>
-        </div>
-      `;
-
-      let patchesHtml = '';
-      if (allAppPatches.length > 0) {
-        patchesHtml += `
-          <div style="font-size: 0.6875rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); margin-bottom: 0.25rem;">
-            📦 App-Specific Patches (${allAppPatches.length})
-          </div>
-          <div style="display: flex; flex-direction: column; gap: 0.375rem; margin-bottom: 0.5rem;">
-            ${allAppPatches.map(renderPatchItem).join('')}
-          </div>
-        `;
-      }
-
-      if (allUnivPatches.length > 0) {
-        patchesHtml += `
-          <div class="patch-section-divider" style="margin: 0.75rem 0 0.5rem 0;" role="separator">
-            <div class="patch-section-divider-line"></div>
-            <span class="patch-section-divider-label">
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
-              Universal Patches (${allUnivPatches.length}) · Compatible with All Apps
-            </span>
-            <div class="patch-section-divider-line"></div>
-          </div>
-          <div style="display: flex; flex-direction: column; gap: 0.375rem;">
-            ${allUnivPatches.map(renderPatchItem).join('')}
-          </div>
-        `;
-      }
-
-      patchContainer.innerHTML = patchesHtml;
-    }
-  }
+  // 4. Interactive selection shared with the provisioning sheet.
+  storePatchDraft = createStorePatchDraft(pkg);
+  renderStorePatchPicker('store-details');
 
   // 5. Action Buttons
   const actionsSlot = document.getElementById('store-details-actions');
@@ -3061,23 +3188,28 @@ function openStoreAppDetails(pkg) {
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
           <span>Configure Options</span>
         </button>
-        <button class="btn btn-primary btn-sm" onclick="closeStoreDetailsModal(); runSingleAppPatch('${escapeHtml(pkg)}')">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-          <span>⚡ Patch Now</span>
-        </button>
+        <button class="btn btn-secondary btn-sm" id="btn-store-details-provision" onclick="saveStorePatchDraft()">Save Patches</button>
+        <button class="btn btn-primary btn-sm" id="btn-store-details-patch-now" onclick="saveStorePatchDraft(true)">Save &amp; Patch Now</button>
       `;
     } else {
       actionsSlot.innerHTML = `
         ${deepLinksHtml}
-        <button class="btn btn-primary btn-sm" onclick="closeStoreDetailsModal(); openProvisionModal('${escapeHtml(friendlyName).replace(/'/g, "\\'")}', '${escapeHtml(pkg)}')">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+        <button class="btn btn-primary btn-sm" id="btn-store-details-provision" onclick="continueStoreProvision()">
           <span>1-Click Provision</span>
         </button>
       `;
     }
   }
 
+  updateStorePatchSelection();
   modal.classList.add('open');
+}
+
+function continueStoreProvision() {
+  if (!storePatchDraft) return;
+  const draft = storePatchDraft;
+  closeStoreDetailsModal();
+  openProvisionModal(null, draft.pkg, draft);
 }
 
 function closeStoreDetailsModal(e) {
@@ -3089,7 +3221,7 @@ function closeStoreDetailsModal(e) {
 // ---------------------------------------------------------------------------
 // 1-Click Provisioning Sheet with Grouped Patches
 // ---------------------------------------------------------------------------
-function openProvisionModal(name, pkg) {
+function openProvisionModal(name, pkg, draft = null) {
   const modal = document.getElementById('provision-modal');
   if (!modal) return;
 
@@ -3110,11 +3242,7 @@ function openProvisionModal(name, pkg) {
   if (titleEl) titleEl.textContent = `Provision ${friendlyName}`;
   if (subtitleEl) subtitleEl.textContent = pkg;
 
-  if (iconSlot) {
-    iconSlot.innerHTML = iconUrl
-      ? `<img src="${iconUrl}" width="44" height="44" alt="" style="width: 44px; height: 44px; border-radius: var(--radius-sm); object-fit: cover;" onerror="this.onerror=null; this.parentElement.innerHTML='<span style=\'font-weight: 600; font-size: 1rem; color: var(--text-muted);\'>${escapeHtml(friendlyName.charAt(0))}</span>'">`
-      : `<span style="font-weight: 600; font-size: 1rem; color: var(--text-muted);">${escapeHtml(friendlyName.charAt(0))}</span>`;
-  }
+  renderStoreAppIcon(iconSlot, iconUrl, friendlyName, 44);
 
   const recVer = getRecommendedTargetVersion(pkg);
   if (recVerEl) {
@@ -3122,186 +3250,18 @@ function openProvisionModal(name, pkg) {
   }
 
 
-  const bestRepo = mfConnected(pkg)[0];
-  if (repoInput) { repoInput.value = bestRepo; repoInput.readOnly = true; }
-  renderProvisionPatches(pkg, bestRepo);
+  storePatchDraft = draft?.pkg === pkg ? draft : createStorePatchDraft(pkg);
+  if (repoInput) repoInput.readOnly = true;
+  renderProvisionPatches(pkg);
   modal.classList.add('open');
 }
 
-function renderProvisionPatches(pkg, defaultRepo) {
-  const container = document.getElementById('prov-patches-container');
-  if (!container) return;
-
-  const bundleGroups = mfBundles(pkg).filter(b => b.patches.length);
-
-  if (bundleGroups.length === 0) {
-    container.innerHTML = `
-      <div style="text-align: center; padding: 2rem 1rem; color: var(--text-muted); font-size: 0.8125rem;">
-        No patches listed for the connected repository. Use Settings → Connected Patch Repositories to choose another source.
-      </div>
-    `;
-    return;
-  }
-
-  // Split into App-Specific Bundles and Universal Bundles
-  const appBundles = [];
-  const univBundles = [];
-  let totalAppPatches = 0;
-  let totalUnivPatches = 0;
-
-  bundleGroups.forEach((group, groupIdx) => {
-    const patches = group.patches || [];
-    const appP = patches.filter(p => !p.isUniversal);
-    const univP = patches.filter(p => p.isUniversal);
-
-    totalAppPatches += appP.length;
-    totalUnivPatches += univP.length;
-
-    if (appP.length > 0) {
-      appBundles.push({
-        group,
-        groupIdx,
-        patches: appP,
-        isUniversalSection: false,
-      });
-    }
-
-    if (univP.length > 0) {
-      univBundles.push({
-        group,
-        groupIdx,
-        patches: univP,
-        isUniversalSection: true,
-      });
-    }
-  });
-
-  const renderBundleAccordion = (item, isAppSpecific, defaultOpen) => {
-    const { group, groupIdx, patches } = item;
-    const accordionKey = `${groupIdx}-${isAppSpecific ? 'app' : 'univ'}`;
-    const listId = `prov-patch-list-${accordionKey}`;
-    const arrowId = `prov-arrow-${accordionKey}`;
-
-    return `
-      <div class="prov-bundle-section" id="prov-bundle-${accordionKey}" style="margin-bottom: 0.625rem; border: 1px solid var(--border-hairline); border-radius: var(--radius-sm); overflow: hidden; background: var(--surface-raised);">
-        <div class="prov-bundle-header" onclick="toggleBundleAccordion('${accordionKey}')" style="display: flex; align-items: center; justify-content: space-between; padding: 0.625rem 0.875rem; background: var(--surface-raised); border-bottom: 1px solid var(--border-hairline); cursor: pointer; user-select: none;">
-          <div class="prov-bundle-title" style="display: flex; align-items: center; gap: 0.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-            <span class="prov-accordion-arrow" id="${arrowId}" style="font-size: 0.6875rem; color: var(--text-muted);">${defaultOpen ? '▼' : '▶'}</span>
-            <span style="font-weight: 600; font-size: 0.8125rem; color: var(--text-primary);">${isAppSpecific ? '📦' : '🌐'} ${escapeHtml(group.bundleName)}</span>
-            ${group.author ? `<span style="font-size: 0.6875rem; color: var(--text-muted);">by ${escapeHtml(group.author)}</span>` : ''}
-          </div>
-          <div class="prov-bundle-ctrls">
-            <span class="prov-bundle-count" style="font-size: 0.6875rem; color: var(--text-muted);">${patches.length} Patches</span>
-            <div class="patch-selection-actions" role="group" aria-label="Select bundle patches">
-              <button type="button" class="btn-micro" onclick="event.stopPropagation(); toggleBundleSelectAll('${accordionKey}', true)">All</button>
-              <button type="button" class="btn-micro" onclick="event.stopPropagation(); toggleBundleSelectAll('${accordionKey}', 'recommended')">Recommended</button>
-              <button type="button" class="btn-micro" onclick="event.stopPropagation(); toggleBundleSelectAll('${accordionKey}', false)">None</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="prov-patch-list" id="${listId}" style="${defaultOpen ? 'display: flex;' : 'display: none;'} flex-direction: column; padding: 0.5rem; gap: 0.25rem; background: var(--surface-lowest); max-height: 240px; overflow-y: auto;">
-          ${patches.map(p => `
-            <label class="prov-patch-item" style="display: flex; align-items: flex-start; gap: 0.625rem; padding: 0.4rem 0.5rem; border-radius: var(--radius-sm); cursor: pointer;">
-              <input type="checkbox" name="prov-patch" data-recommended="${p.recommended}" data-universal="${p.isUniversal}" data-bundle="${groupIdx}" value="${escapeHtml(p.name)}" data-repo="${escapeHtml(group.bundleRepo)}" ${p.default ? 'checked' : ''} style="margin-top: 0.2rem; accent-color: var(--accent-base);">
-              <div class="prov-patch-content" style="flex: 1; min-width: 0;">
-                <div class="prov-patch-name" style="font-size: 0.8125rem; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
-                  <span>${escapeHtml(p.name)}</span>
-                  ${p.isUniversal ? `<span class="badge badge-accent" style="font-size: 0.625rem; font-weight: 700; text-transform: uppercase;">Universal</span>` : ''}
-                  ${p.targetVersion ? `<span class="badge" style="font-size: 0.65rem;">v${escapeHtml(p.targetVersion)}</span>` : ''}
-                </div>
-                ${p.description ? `<div class="prov-patch-desc" style="font-size: 0.75rem; color: var(--text-secondary); line-height: 1.3; margin-top: 0.125rem;">${escapeHtml(p.description)}</div>` : ''}
-              </div>
-            </label>
-          `).join('')}
-        </div>
-      </div>
-    `;
-  };
-
-  let html = '';
-
-  // Section 1: App-Specific Patches (ALWAYS FIRST)
-  if (appBundles.length > 0) {
-    html += `
-      <div style="font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); margin-bottom: 0.5rem; display: flex; align-items: center; gap: 0.375rem;">
-        <span>📦 App-Specific Patches</span>
-        <span class="badge badge-accent" style="font-size: 0.625rem; font-weight: 700;">${totalAppPatches}</span>
-      </div>
-      ${appBundles.map((item, idx) => renderBundleAccordion(item, true, idx === 0)).join('')}
-    `;
-  }
-
-  // Section 2: Universal Patches & Mutators (ALWAYS SECOND)
-  if (univBundles.length > 0) {
-    html += `
-      <div class="patch-section-divider" style="margin: 1.25rem 0 0.75rem 0;" role="separator" aria-label="Universal Patch Sources">
-        <div class="patch-section-divider-line"></div>
-        <span class="patch-section-divider-label">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
-          Universal Patches & Mutators (${totalUnivPatches}) · Compatible with All Apps
-        </span>
-        <div class="patch-section-divider-line"></div>
-      </div>
-      <button type="button" class="btn-micro patch-universal-action" onclick="mfClearProvision()">Disable all universal patches</button>
-      ${univBundles.map((item, idx) => renderBundleAccordion(item, false, appBundles.length === 0 && idx === 0)).join('')}
-    `;
-  }
-
-  container.innerHTML = html;
+function renderProvisionPatches(pkg) {
+  if (storePatchDraft?.pkg !== pkg) storePatchDraft = createStorePatchDraft(pkg);
+  renderStorePatchPicker('prov');
 }
 
-function toggleBundleAccordion(key) {
-  const list = document.getElementById(`prov-patch-list-${key}`);
-  const arrow = document.getElementById(`prov-arrow-${key}`);
-  if (!list) return;
-
-  const isHidden = list.style.display === 'none';
-  list.style.display = isHidden ? 'flex' : 'none';
-  if (arrow) arrow.textContent = isHidden ? '▼' : '▶';
-}
-
-function toggleBundleSelectAll(key, isSelectAll) {
-  const checkboxes = document.querySelectorAll(`#prov-patch-list-${key} input[name="prov-patch"]`);
-  selectProvisionPatches(checkboxes, isSelectAll);
-}
-
-function selectProvisionPatches(checkboxes, mode) {
-  checkboxes.forEach(cb => {
-    if (mode !== 'recommended') cb.checked = Boolean(mode);
-    else if (['true','false'].includes(cb.dataset.recommended)) cb.checked = cb.dataset.recommended === 'true';
-  });
-}
-
-function filterProvPatches(query) {
-  const q = (query || '').toLowerCase().trim();
-  const sections = document.querySelectorAll('.prov-bundle-section');
-
-  sections.forEach(sec => {
-    let visibleCount = 0;
-    const items = sec.querySelectorAll('.prov-patch-item');
-    items.forEach(item => {
-      const name = item.querySelector('.prov-patch-name')?.textContent?.toLowerCase() || '';
-      const desc = item.querySelector('.prov-patch-desc')?.textContent?.toLowerCase() || '';
-      const match = !q || name.includes(q) || desc.includes(q);
-      item.style.display = match ? 'flex' : 'none';
-      if (match) visibleCount++;
-    });
-
-    sec.style.display = visibleCount > 0 ? 'block' : 'none';
-    const countBadge = sec.querySelector('.prov-bundle-count');
-    if (countBadge) {
-      countBadge.textContent = q ? `${visibleCount} of ${items.length} Patches` : `${items.length} Patches`;
-    }
-
-    if (q && visibleCount > 0) {
-      const list = sec.querySelector('.prov-patch-list');
-      const arrow = sec.querySelector('.prov-accordion-arrow');
-      if (list) list.style.display = 'flex';
-      if (arrow) arrow.textContent = '▼';
-    }
-  });
-}
+function filterProvPatches(query) { filterStorePatchPicker('prov', query); }
 
 // ---------------------------------------------------------------------------
 // App & Patch Update Action Modal
@@ -3421,10 +3381,7 @@ function closeAppUpdateModal(e) {
   if (modal) modal.classList.remove('open');
 }
 
-function toggleAllProvPatches(selectAll) {
-  const checkboxes = document.querySelectorAll('#prov-patches-container input[name="prov-patch"]');
-  selectProvisionPatches(checkboxes, selectAll);
-}
+function toggleAllProvPatches(selectAll) { selectStorePatches(selectAll); }
 
 function closeProvisionModal(e) {
   if (e && e.target !== e.currentTarget && e.currentTarget.id === 'provision-modal') return;
@@ -3432,64 +3389,36 @@ function closeProvisionModal(e) {
   if (modal) modal.classList.remove('open');
 }
 
-async function confirmProvisionApp() {
-  const nameInput = document.getElementById('prov-app-name');
-  const pkgInput = document.getElementById('prov-app-pkg');
-  const repoInput = document.getElementById('prov-app-repo');
+async function confirmProvisionApp() { return saveStorePatchDraft(); }
 
-  const name = nameInput?.value?.trim() || '';
-  const pkg = pkgInput?.value?.trim() || '';
-  const repo = repoInput?.value?.trim() || '';
-
-  if (!pkg) {
-    showToast('Package identifier is required', 'error');
+async function saveStorePatchDraft(runAfterSave = false) {
+  const draft = storePatchDraft;
+  if (!draft || draft.saving) return;
+  const {enabled, repos, conflict, patches} = storePatchSelection(draft);
+  if (conflict || (!draft.app && !enabled.length)) {
+    showToast(conflict || 'Select at least one patch.', 'error');
     return;
   }
-
-  const selectedCheckboxes = Array.from(document.querySelectorAll('#prov-patches-container input[name="prov-patch"]:checked'));
-  const selectedPatches = selectedCheckboxes.map(cb => ({
-    name: cb.value,
-    repo: cb.dataset.repo || repo
-  }));
-
-  const catalogItem = (morpheCatalogData && morpheCatalogData[pkg]) ? morpheCatalogData[pkg] : null;
-  const bundleGroups = mfBundles(pkg).filter(b => b.patches.length);
-  const allCommunityRepos = Array.from(new Set([
-    repo,
-    ...mfConnected(pkg),
-    ...bundleGroups.map(b => b.bundleRepo).filter(Boolean),
-    ...selectedPatches.map(p => p.repo).filter(Boolean)
-  ].filter(Boolean)));
-
-  const confirmBtn = document.getElementById('btn-confirm-provision');
-  if (confirmBtn) confirmBtn.disabled = true;
-
+  draft.saving = true;
+  updateStorePatchSelection();
   try {
     const res = await fetch('/api/catalog/provision', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        package: pkg,
-        name: name || pkg,
-        repo_url: repo,
-        all_repos: allCommunityRepos,
-        patches: Array.from(document.querySelectorAll('#prov-patches-container input[name="prov-patch"]'), cb => ({
-          name: cb.value, repo: cb.dataset.repo || repo,
-          enabled: cb.checked, universal: cb.dataset.universal === "true"
-        }))
-      })
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({package: draft.pkg, name: draft.app?.package_name || morpheCatalogData?.[draft.pkg]?.name || draft.pkg,
+        editing: Boolean(draft.app), connected_repos: repos, patches})
     });
     const result = await res.json();
     if (!res.ok) throw new Error(result.error || `HTTP ${res.status}`);
-
-    showToast(`Provisioned ${name || pkg} with ${selectedPatches.length} patches into build queue!`, 'success');
-    closeProvisionModal();
+    showToast(`${enabled.length} patches saved for ${morpheCatalogData?.[draft.pkg]?.name || draft.pkg}.`, 'success');
+    if (draft === storePatchDraft) { closeProvisionModal(); closeStoreDetailsModal(); storePatchDraft = null; }
     await loadConfig();
     renderStoreCatalog(false);
+    if (runAfterSave) await runSingleAppPatch(draft.pkg);
   } catch (err) {
-    showToast(`Provisioning failed: ${err.message}`, 'error');
+    showToast(`Unable to save patches: ${err.message}`, 'error');
   } finally {
-    if (confirmBtn) confirmBtn.disabled = false;
+    draft.saving = false;
+    if (storePatchDraft === draft) updateStorePatchSelection();
   }
 }
 
@@ -5964,8 +5893,6 @@ window.runSingleAppPatch = runSingleAppPatch;
 window.deleteConfiguredApp = deleteConfigApp;
 window.openAppUpdateModal = openAppUpdateModal;
 window.closeAppUpdateModal = closeAppUpdateModal;
-window.toggleBundleAccordion = toggleBundleAccordion;
-window.toggleBundleSelectAll = toggleBundleSelectAll;
 window.filterProvPatches = filterProvPatches;
 window.saveCustomApkUrl = saveCustomApkUrl;
 window.handleCustomApkFileSelected = handleCustomApkFileSelected;
@@ -11011,8 +10938,7 @@ function mfClearUniversal() {
 }
 
 function mfClearProvision() {
-  document.querySelectorAll('#prov-patches-container input[data-universal="true"]')
-    .forEach(cb => { cb.checked = false; });
+  if (storePatchDraft) selectStorePatches(false, [...storePatchDraft.items.values()].filter(p => p.isUniversal).map(p => p.key));
 }
 
 async function mfSaveOptions(pkg, items, bundles, target_arch, enabled) {

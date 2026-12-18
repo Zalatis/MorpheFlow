@@ -78,8 +78,8 @@
   <!-- Google Fonts: Geist & Geist Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="preload" as="style" href="css/morphe.css?v=2.4.4-5">
-  <link rel="stylesheet" href="css/morphe.css?v=2.4.4-5">
+  <link rel="preload" as="style" href="css/morphe.css?v=2.4.4-6">
+  <link rel="stylesheet" href="css/morphe.css?v=2.4.4-6">
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=block" />
 </head>
@@ -621,26 +621,29 @@
         </div>
 
         <div class="form-group">
-          <label class="form-label">Primary Patch Repository</label>
-          <input type="text" class="form-input" id="prov-app-repo" value="https://github.com/MorpheApp/morphe-patches">
-          <span class="form-helper" id="prov-app-helper">Verified source with compatible community patches</span>
+          <label class="form-label">Primary Selected Patch Repository</label>
+          <input type="text" class="form-input" id="prov-app-repo" value="" readonly>
+          <span class="form-helper" id="prov-app-helper">Select patches to connect their repositories automatically.</span>
         </div>
 
         <div style="margin-top: 1rem;">
           <div class="section-heading-row" style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem;">
             <label class="form-label" style="margin-bottom: 0;">Available Patch Bundles & Mutators</label>
             <div class="patch-selection-actions" role="group" aria-label="Select patches to provision">
-              <button type="button" class="btn-micro" onclick="toggleAllProvPatches(true)">All</button>
-              <button type="button" class="btn-micro" onclick="toggleAllProvPatches('recommended')">Recommended</button>
+              <button type="button" class="btn-micro" title="Select all patches in selected sources, or the suggested source" onclick="toggleAllProvPatches(true)">All</button>
+              <button type="button" class="btn-micro" title="Apply recommended patches in selected sources, or the suggested source" onclick="toggleAllProvPatches('recommended')">Recommended</button>
               <button type="button" class="btn-micro" onclick="toggleAllProvPatches(false)">None</button>
             </div>
           </div>
 
           <div class="store-search-wrap" style="margin-bottom: 0.75rem;">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-            <input type="text" id="prov-patch-search" placeholder="Search patches by keyword (e.g. ads, theme, oled, pip)…" oninput="filterProvPatches(this.value)">
+            <input type="search" id="prov-patch-search" aria-label="Search patches" placeholder="Search patches by keyword (e.g. ads, theme, oled, pip)…" oninput="filterProvPatches(this.value)">
           </div>
 
+          <div class="form-helper store-patch-bulk-help">All and Recommended apply to selected sources, or the suggested source. None clears every selection.</div>
+          <div class="store-patch-summary" id="prov-patch-count" aria-live="polite"></div>
+          <div class="store-patch-warning" id="prov-patch-warning" role="status"></div>
           <div class="prov-patches-wrapper" id="prov-patches-container">
             <div style="text-align: center; padding: 2rem 1rem; color: var(--text-muted); font-size: 0.8125rem;">
               Loading compatible patches…
@@ -686,13 +689,24 @@
           <p id="store-details-desc" style="font-size: 0.8125rem; color: var(--text-secondary); line-height: 1.5; margin: 0; background: var(--surface-sunken); padding: 0.75rem 0.875rem; border-radius: var(--radius-sm); border: 1px solid var(--border-hairline);"></p>
         </div>
 
-        <!-- Compatible Patch Bundles Preview -->
+        <!-- Interactive Community Patch Selection -->
         <div style="margin-bottom: 0.5rem;">
-          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem;">
+          <div class="section-heading-row">
             <h4 style="font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); margin: 0;">Compatible Community Patches</h4>
-            <span id="store-details-patch-count" style="font-size: 0.6875rem; color: var(--accent-base); font-weight: 600;">0 Patches Available</span>
+            <span id="store-details-patch-count" aria-live="polite" style="font-size: 0.6875rem; color: var(--accent-base); font-weight: 600;">0 Patches Available</span>
           </div>
-          <div id="store-details-patches-container" style="display: flex; flex-direction: column; gap: 0.5rem; max-height: 240px; overflow-y: auto; background: var(--surface-lowest); border: 1px solid var(--border-hairline); border-radius: var(--radius-sm); padding: 0.625rem;">
+          <div class="patch-selection-actions store-details-selection-actions" role="group" aria-label="Select community patches">
+            <button type="button" class="btn-micro" title="Select all patches in selected sources, or the suggested source" onclick="selectStorePatches(true)">All</button>
+            <button type="button" class="btn-micro" title="Apply recommended patches in selected sources, or the suggested source" onclick="selectStorePatches('recommended')">Recommended</button>
+            <button type="button" class="btn-micro" onclick="selectStorePatches(false)">None</button>
+          </div>
+          <div class="store-search-wrap" style="margin-bottom: 0.75rem;">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            <input type="search" id="store-details-patch-search" aria-label="Search community patches" placeholder="Search patches or repositories…" oninput="filterStorePatchPicker('store-details', this.value)">
+          </div>
+          <div class="form-helper store-patch-bulk-help">All and Recommended apply to selected sources, or the suggested source. None clears every selection.</div>
+          <div class="store-patch-warning" id="store-details-patch-warning" role="status"></div>
+          <div id="store-details-patches-container" class="prov-patches-wrapper store-details-patch-picker">
             <!-- Populated with App-Specific then Universal patch sections -->
           </div>
         </div>
@@ -700,7 +714,7 @@
 
       <div class="drawer-footer" style="padding: 1rem 1.25rem; background: var(--surface-raised); display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem;">
         <button class="btn-secondary btn-sm" onclick="closeStoreDetailsModal()">Close</button>
-        <div id="store-details-actions" style="display: flex; gap: 0.5rem;">
+        <div id="store-details-actions" style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
           <!-- Dynamically populated with 1-Click Provision / Configured button -->
         </div>
       </div>
@@ -1275,6 +1289,6 @@
 
   <!-- Client Application Logic -->
   <script src="js/qrcode.js?v=2.0.4"></script>
-  <script src="js/app.js?v=2.4.4-7"></script>
+  <script src="js/app.js?v=2.4.4-8"></script>
 </body>
 </html>

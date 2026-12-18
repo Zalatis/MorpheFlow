@@ -12,6 +12,7 @@ export interface Env {
   AUTH_PASSWORD?: string;
   AUTH_SECRET?: string;
   GITHUB_TOKEN?: string;
+  APKMIRROR_BASIC_AUTH?: string;
   GITHUB_REPO?: string;
   WEBHOOK_SECRET?: string;
   MORPHEFLOW_RUNNER_URL?: string;

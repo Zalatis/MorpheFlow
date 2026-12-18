@@ -150,6 +150,10 @@ Set in GitHub: **Your Repo ➔ Settings ➔ Secrets and variables ➔ Actions �
 
 ---
 
+#### Optional APKMirror API authentication
+
+APKMirror source checks use the public search by default. If you have authorized APKMirror API credentials, set the Worker secret `APKMIRROR_BASIC_AUTH` to your complete Basic Authorization header with `npx wrangler secret put APKMIRROR_BASIC_AUTH`. Do not commit credentials. The public search remains the fallback if the API is unavailable.
+
 ### 4. Common Pitfalls & How to Fix Them
 
 * **"No jobs were run" or "Workflow dispatch skipped"**:

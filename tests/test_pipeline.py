@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -104,6 +105,23 @@ class PipelineTests(unittest.TestCase):
         with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, output)):
             versions = m.get_patch_versions({"repo"}, {self.pkg: {"a": {"repo": "Shared"}}})
         self.assertEqual(versions[self.pkg]["a"]["repo"][2], "21.35.448")
+
+    def test_merge_catalog_provisioned_options_without_hashes(self):
+        m = Morphe.__new__(Morphe)
+        m.options_dir = self.root / "options"
+        m.repo_details = {"repo1": {"owner": "One"}, "repo2": {"owner": "Two"}}
+        app_dir = m.options_dir / self.pkg
+        app_dir.mkdir(parents=True)
+        for owner in ("One", "Two"):
+            (app_dir / f"{owner}_options.json").write_text(json.dumps({
+                "meta": {"repo": f"https://github.com/{owner}/patches"},
+                "patches": {owner: {"enabled": True}, "Disabled": {"enabled": False}},
+            }))
+        merged = json.loads(m.merge_target_repos(self.pkg, {"repo1", "repo2"}, "1").read_text())
+        self.assertEqual(len(merged), 2)
+        self.assertEqual({entry["meta"]["source"] for entry in merged},
+                         {"https://github.com/One/patches", "https://github.com/Two/patches"})
+        self.assertTrue(all(not entry["patches"]["Disabled"]["enabled"] for entry in merged))
 
     def test_google_play_rate_limit_skips_further_delivery_requests(self):
         client = downloader.Downloader(self.root, "universal", self.root)
