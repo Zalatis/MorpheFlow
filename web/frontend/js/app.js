@@ -1886,6 +1886,22 @@ function getLatestPatchBundleVersion(appRepos) {
   return latestVer;
 }
 
+function configuredPatchPreview(app) {
+  const sources = new Set((app.repos || []).flatMap(repo =>
+    [repo, cleanRepoSlug(repo), extractRepoOwner(repo)].map(key => key.toLowerCase())));
+  let selected = null;
+  for (const [owner, value] of Object.entries(app.options || {})) {
+    if (!sources.has(owner.toLowerCase())) continue;
+    const patches = (Array.isArray(value) ? value.at(-1) : value)?.patches;
+    if (!patches || !Object.keys(patches).length) continue;
+    selected ??= [];
+    for (const [name, patch] of Object.entries(patches)) {
+      if (patch?.enabled) selected.push({name, owner});
+    }
+  }
+  return selected;
+}
+
 function getAppVersionInfo(app) {
   const pkg = app.package || app.package_name;
   const lastRes = app.last_result || null;
@@ -1914,22 +1930,9 @@ function getAppVersionInfo(app) {
   const repos = app.repos || [];
   const latestPatchVer = getLatestPatchBundleVersion(repos);
 
-  // 5. Applied Patches & Top 1-2 Preview Chips
-  let appliedPatches = [];
-  if (lastRes && Array.isArray(lastRes.applied_patches)) {
-    appliedPatches = lastRes.applied_patches;
-  } else if (Array.isArray(app.applied_patches)) {
-    appliedPatches = app.applied_patches;
-  } else if (app.options) {
-    for (const repoKey of Object.keys(app.options)) {
-      const repoPatches = app.options[repoKey]?.patches || {};
-      for (const pKey of Object.keys(repoPatches)) {
-        if (repoPatches[pKey]?.enabled) {
-          appliedPatches.push({ name: pKey, owner: repoKey });
-        }
-      }
-    }
-  }
+  // Show the saved selection, including an explicit empty one, ahead of build history.
+  const selected = configuredPatchPreview(app);
+  const appliedPatches = selected ?? lastRes?.applied_patches ?? app.applied_patches ?? [];
 
   let previewPatchesHtml = '';
   if (appliedPatches.length > 0) {
@@ -1952,7 +1955,7 @@ function getAppVersionInfo(app) {
   } else {
     previewPatchesHtml = `
       <div class="patch-preview-chips">
-        <span class="patch-chip-tag" style="color: var(--text-muted);">Default bundle patches</span>
+        <span class="patch-chip-tag" style="color: var(--text-muted);">${selected ? 'No patches selected' : 'Default bundle patches'}</span>
       </div>
     `;
   }
@@ -2029,7 +2032,7 @@ function getAppVersionInfo(app) {
 
   const ghRepo = 'wiwek13/MorpheFlow';
   const releaseUrl = lastRes?.release_url || app.release_url || `https://github.com/${ghRepo}/releases`;
-  const patchCount = lastRes?.applied_count ?? appliedPatches.length;
+  const patchCount = selected?.length ?? lastRes?.applied_count ?? appliedPatches.length;
 
   const sha256 = lastRes?.sha256 || app.sha256 || null;
   const vtPermalink = sha256 ? `https://www.virustotal.com/gui/file/${sha256}` : null;
@@ -5317,6 +5320,13 @@ async function saveAndPatchAppDrawer() {
 // ---------------------------------------------------------------------------
 // Obtainium Group Export & Sync Modal
 // ---------------------------------------------------------------------------
+const MICROG_RE = {package: 'app.revanced.android.gms', name: 'MicroG-RE'};
+
+function getObtainiumApps() {
+  const others = (state.configuredApps || []).filter(a => (a.package || a.package_name) !== MICROG_RE.package);
+  return [MICROG_RE, ...others];
+}
+
 let obtainiumSelectedApps = new Set();
 let obtainiumFilterQuery = '';
 
@@ -5354,6 +5364,20 @@ function setObtainiumSourceMode(mode) {
 }
 
 function buildObtainiumAppPayload(pkg, mode = obtainiumSourceMode) {
+  // The companion is published upstream independently of the patched app feeds.
+  if (pkg === MICROG_RE.package) {
+    return {
+      id: pkg, name: MICROG_RE.name, author: 'MorpheApp',
+      url: 'https://github.com/MorpheApp/MicroG-RE',
+      preferredApkIndex: 0,
+      additionalSettings: JSON.stringify({
+        apkFilterRegEx: '^microg-[0-9]+(?:\\.[0-9]+)*\\.apk$',
+        includePrereleases: false,
+        autoCheckForUpdates: true
+      })
+    };
+  }
+
   const app = state.configuredApps.find(a => (a.package || a.package_name) === pkg) || { package: pkg };
   const catalogItem = (morpheCatalogData && morpheCatalogData[pkg]) ? morpheCatalogData[pkg] : null;
   const appName = app.name || catalogItem?.name || getFallbackAppName(pkg);
@@ -5369,7 +5393,7 @@ function buildObtainiumAppPayload(pkg, mode = obtainiumSourceMode) {
     });
 
     return {
-      id: pkg,
+      id: app.obtainium_id || pkg,
       url: `${origin}/obtainium/${encodeURIComponent(pkg)}?format=html`,
       author: 'MorpheFlow',
       name: appName,
@@ -5393,7 +5417,7 @@ function buildObtainiumAppPayload(pkg, mode = obtainiumSourceMode) {
   });
 
   return {
-    id: pkg,
+    id: app.obtainium_id || pkg,
     url: `https://github.com/${repo}`,
     author: repo.split('/')[0] || 'MorpheFlow',
     name: appName,
@@ -5420,7 +5444,7 @@ function openObtainiumQR(pkg) {
 
   function render() {
     const current = packages[index];
-    dialog.querySelector('#qr-app').textContent = getAppDisplayName(current) + ' · ' + current;
+    dialog.querySelector('#qr-app').textContent = buildObtainiumAppPayload(current).name + ' · ' + current;
     dialog.querySelector('#qr-position').textContent = (index + 1) + ' / ' + packages.length;
     prev.disabled = index === 0;
     next.disabled = index === packages.length - 1;
@@ -5456,12 +5480,12 @@ function openObtainiumQR(pkg) {
   dialog.showModal();
 }
 
-function openObtainiumModal() {
+function openObtainiumModal(companionOnly = false) {
   const modal = document.getElementById('modal-obtainium');
   if (!modal) return;
 
-  // By default, select all configured apps
-  obtainiumSelectedApps = new Set(state.configuredApps.map(a => a.package || a.package_name));
+  const apps = companionOnly ? [MICROG_RE] : getObtainiumApps();
+  obtainiumSelectedApps = new Set(apps.map(a => a.package || a.package_name));
   obtainiumFilterQuery = '';
 
   const searchInput = document.getElementById('obtainium-search-input');
@@ -5486,7 +5510,7 @@ function renderObtainiumAppsList() {
   const countBadge = document.getElementById('obtainium-selected-count');
   if (!container) return;
 
-  const allApps = state.configuredApps || [];
+  const allApps = getObtainiumApps();
   let displayApps = allApps;
 
   if (obtainiumFilterQuery) {
@@ -5530,7 +5554,7 @@ function renderObtainiumAppsList() {
           </div>
           <div style="min-width: 0; flex: 1;">
             <div style="font-size: 0.8125rem; font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-              ${escapeHtml(appName)}
+              ${escapeHtml(appName)}${pkg === MICROG_RE.package ? ' · GitHub (Universal)' : ''}
             </div>
             <div style="font-size: 0.6875rem; font-family: var(--font-mono); color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
               ${escapeHtml(pkg)}
@@ -5555,13 +5579,13 @@ function toggleObtainiumApp(pkg, isChecked) {
   }
   const countBadge = document.getElementById('obtainium-selected-count');
   if (countBadge) {
-    countBadge.textContent = `${obtainiumSelectedApps.size}/${state.configuredApps.length} Selected`;
+    countBadge.textContent = `${obtainiumSelectedApps.size}/${getObtainiumApps().length} Selected`;
   }
   updateObtainiumExportJson();
 }
 
 function toggleAllObtainiumApps(selectAll) {
-  const allApps = state.configuredApps || [];
+  const allApps = getObtainiumApps();
   if (selectAll) {
     for (const app of allApps) {
       const pkg = app.package || app.package_name;
@@ -5625,7 +5649,7 @@ function openObtainiumHelper() {
   for (const pkg of obtainiumSelectedApps) {
     const link = document.createElement('a');
     link.className = 'btn-secondary btn-sm';
-    link.textContent = getAppDisplayName(pkg) + ' · ' + pkg;
+    link.textContent = buildObtainiumAppPayload(pkg).name + ' · ' + pkg;
     link.href = getObtainiumRedirectUrl(pkg);
     link.target = '_blank';
     link.rel = 'noopener noreferrer';

@@ -503,9 +503,23 @@ async def get_catalog(refresh: bool = False) -> Response:
 
 
 @app.get("/api/config")
-async def get_config() -> dict[str, Any]:
+def get_config() -> dict[str, Any]:
     try:
-        return config_manager.get_full_config()
+        cfg = config_manager.get_full_config()
+        # Overview and the Store need current switches even before the first build.
+        # Keep patch parameters and disconnected repositories out of this response.
+        for app in cfg["packages"]:
+            app["obtainium_id"] = portal.obtainium_install_id(app["package"], app.get("last_result"))
+            owners = {options_manager.extract_repo_owner(repo).casefold() for repo in app["repos"]}
+            files = options_manager.get_app_options(app["package"])["files"]
+            app["options"] = {
+                owner: {"patches": {
+                    name: {"enabled": patch.get("enabled") is True}
+                    for name, patch in file["patches"].items() if isinstance(patch, dict)
+                }}
+                for owner, file in files.items() if owner.casefold() in owners
+            }
+        return cfg
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

@@ -4,7 +4,9 @@ import json
 import logging
 import os
 import re
+from functools import lru_cache
 from html import escape
+from zipfile import ZipFile
 from threading import Lock
 from time import monotonic
 from urllib.parse import quote
@@ -93,9 +95,14 @@ def provision(body: Selection):
             return JSONResponse({"error": "Application not found"}, status_code=404)
         previous = current.get("repos", [])
         # Catalog suggestions and patch defaults never authorize a new repository.
-        requested = body.connected_repos if body.editing and body.connected_repos is not None else previous
+        requested = body.connected_repos if body.connected_repos is not None else previous
         try:
-            active = list(dict.fromkeys(repository(r, gitlab) for r in requested if r.strip()))
+            repos = {}
+            for raw in requested:
+                if raw.strip():
+                    url = repository(raw, gitlab)
+                    repos.setdefault(url.casefold(), url)
+            active = list(repos.values())
             if not active:
                 active = [OFFICIAL_REPO]
             allowed = {r.casefold(): r for r in active}
@@ -103,6 +110,8 @@ def provision(body: Selection):
             for patch in body.patches:
                 url = repository(patch.repo.strip() or active[0], gitlab)
                 connected = allowed.get(url.casefold())
+                if not connected and patch.enabled and body.connected_repos is not None:
+                    raise ValueError(f"No connected repository for patch: {patch.name[:120]}")
                 if connected and patch.name.strip():
                     selections.setdefault(connected, {})[patch.name.strip()] = patch
         except ValueError as exc:
@@ -178,10 +187,11 @@ async def run_batch(req: BatchRequest):
         return JSONResponse({"message": "A build is already in progress."}, status_code=409)
 
 
-def _published_apk(package):
+def _published_apk(package, result=None):
     if not re.fullmatch(r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*", package):
         raise HTTPException(404, "Invalid package")
-    result = config.get_last_patch_result(package) or {}
+    if result is None:
+        result = config.get_last_patch_result(package) or {}
     path = result.get("download_url") or ""
     if not path.startswith(f"/files/{package}/") or not path.endswith(".apk"):
         raise HTTPException(404, "No patched APK for this package")
@@ -249,9 +259,8 @@ def _release_key(version):
                  for part in re.findall(r"[0-9]+|[^0-9]+", version))
 
 
-@router.api_route("/obtainium/{package}", methods=["GET", "HEAD"])
-def obtainium_page(package: str, arch: str | None = None):
-    primary = _published_apk(package)
+def _feed_selection(package, arch=None, result=None):
+    primary = _published_apk(package, result)
     files = _feed_files(package, primary)
     if arch and arch not in TARGETS:
         raise HTTPException(400, "Unknown architecture")
@@ -264,11 +273,50 @@ def obtainium_page(package: str, arch: str | None = None):
         abi = files[path]
         return (_release_key(version), path == primary, abi == "universal", abi == "arm64-v8a", path)
 
-    selected = max(candidates, key=priority)
+    ordered = {path: files[path] for path in sorted(files, key=priority, reverse=True)}
+    return max(candidates, key=priority), ordered
+
+
+@lru_cache(maxsize=256)
+def _manifest_package(path, mtime_ns, size):
+    """Cache by file revision so rebuilding the same version refreshes its install ID."""
+    from pyaxmlparser.axmlprinter import AXMLPrinter
+
+    with ZipFile(path) as apk:
+        info = apk.getinfo("AndroidManifest.xml")
+        if info.file_size > 16 * 1024 * 1024:
+            raise ValueError("Oversized Android manifest")
+        manifest = AXMLPrinter(apk.read(info)).get_xml_obj()
+    package = manifest.get("package", "")
+    if not re.fullmatch(r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+", package):
+        raise ValueError("Invalid Android package")
+    return package
+
+
+def obtainium_install_id(package, result):
+    if not result or not result.get("download_url"):
+        return package
+    try:
+        selected, _ = _feed_selection(package, result=result)
+        root = config.PATCHED_DIR.resolve()
+        path = root / selected
+        if not path.exists():
+            path = variant_file(root, selected) or path
+        stat = path.stat()
+        return _manifest_package(path, stat.st_mtime_ns, stat.st_size)
+    except Exception as exc:
+        # A missing or unreadable APK must not prevent loading the whole dashboard.
+        logger.warning("Cannot resolve Obtainium ID for %s (%s)", package, type(exc).__name__)
+        return package
+
+
+@router.api_route("/obtainium/{package}", methods=["GET", "HEAD"])
+def obtainium_page(package: str, arch: str | None = None):
+    selected, files = _feed_selection(package, arch)
     rows = []
     # Obtainium reads anchors, sorts them and takes one URL. Keep manual
     # downloads as ordinary GET forms so they cannot override the feed.
-    for path in sorted(files, key=priority, reverse=True):
+    for path in files:
         _, version, name = path.split("/")
         url = "/files/" + quote(path, safe="/")
         label = f"{escape(version)} · {files[path]}"

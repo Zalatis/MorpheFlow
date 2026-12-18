@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import subprocess
+import zipfile
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -16,6 +17,18 @@ API = f"https://api.github.com/repos/{PROJECT}/releases/latest"
 BASE = "2.7.0"
 BASE_HASH = "7d6a28a58bd772f80646f6c4aa3bf5fae7836ded0702705750a5bd5d6144b583"
 MAX_BYTES = 256 * 1024 * 1024
+
+
+def requires_modern_cli(bundle: Path) -> bool:
+    """Patcher 2.x bundles can reference classes absent from Desktop 1.x."""
+    if bundle.parent.name.lower() == "morpheapp-morphe-patches":
+        return True
+    try:
+        with zipfile.ZipFile(bundle) as archive, archive.open("META-INF/MANIFEST.MF") as manifest:
+            match = re.search(rb"(?im)^Patcher-Version:[ \t]*v?(\d+)\.", manifest.read(65536))
+            return bool(match and int(match[1]) >= 2)
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return False
 
 
 def version(value):

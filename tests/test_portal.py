@@ -110,6 +110,33 @@ class PortalTests(unittest.TestCase):
         self.assertIs(files["Test"]["patches"]["Example"]["enabled"], False)
         self.assertEqual(self.provision(editing=True, connected_repos=[])["repos"], [official])
 
+    def test_store_selection_survives_first_add_reload_and_edit(self):
+        self.pkg = "com.spocky.projengmenu"
+        repo = "https://github.com/hyzor/hyzor-morphe-patches"
+        patches = [
+            {"repo": repo, "name": "Disable tracking", "enabled": True, "options": {"custom": 1}},
+            {"repo": repo, "name": "Second patch", "enabled": False},
+        ]
+        app = self.provision(editing=False, connected_repos=[repo, repo.replace("hyzor", "Hyzor")], patches=patches)
+        self.assertEqual(app["repos"], [repo])
+        self.assertEqual(app["options"], {"hyzor": {"patches": {
+            "Disable tracking": {"enabled": True}, "Second patch": {"enabled": False},
+        }}})
+        patches[0] = {"repo": repo, "name": "Disable tracking", "enabled": False}
+        app = self.provision(editing=True, connected_repos=[repo], patches=patches)
+        self.assertFalse(app["options"]["hyzor"]["patches"]["Disable tracking"]["enabled"])
+        saved = self.client.get("/api/options/" + self.pkg).json()["files"]["hyzor"]
+        self.assertEqual(saved["patches"]["Disable tracking"]["options"], {"custom": 1})
+        self.assertEqual(self.provision(editing=True, connected_repos=[])["options"], {})
+
+    def test_store_rejects_enabled_patch_from_disconnected_source(self):
+        response = self.client.post("/api/catalog/provision", json={
+            "package": self.pkg, "connected_repos": [self.portal.OFFICIAL_REPO],
+            "patches": [{"name": "Example", "repo": "https://github.com/Test/Community"}],
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(self.config.get_apps_list())
+
     def test_batch_is_not_a_package(self):
         self.provision()
         with patch.object(self.portal.runner, "trigger_run", new_callable=AsyncMock) as trigger:
@@ -145,6 +172,31 @@ class PortalTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/download/" + self.pkg).content, b"fixture")
             get.return_value = {"download_url": f"/files/{self.pkg}/../secret.apk"}
             self.assertEqual(self.client.get("/api/download/" + self.pkg).status_code, 404)
+
+    def test_obtainium_install_id_uses_selected_variant_and_refreshes_on_rebuild(self):
+        from zipfile import ZipFile
+        from xml.etree.ElementTree import fromstring
+
+        self.provision()
+        folder = self.config.PATCHED_DIR / self.pkg
+        old = folder / "1" / f"{self.pkg}_1_patched_universal.apk"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"old")
+        latest = folder / "2" / "variants" / f"{self.pkg}_2_patched_arm64-v8a.apk"
+        latest.parent.mkdir(parents=True)
+        result = {"download_url": f"/files/{self.pkg}/1/{old.name}"}
+
+        with (patch.object(self.config, "get_last_patch_result", return_value=result),
+              patch("pyaxmlparser.axmlprinter.AXMLPrinter") as parser):
+            parser.side_effect = lambda data: type("Parsed", (), {"get_xml_obj": lambda self: fromstring(data)})()
+            for install_id in ("app.morphe.android.apps.youtube.music", "org.example.other"):
+                with ZipFile(latest, "w") as archive:
+                    archive.writestr("AndroidManifest.xml", f'<manifest package="{install_id}"/>')
+                app = self.client.get("/api/config").json()["packages"][0]
+                self.assertEqual(app["package"], self.pkg)
+                self.assertEqual(app["obtainium_id"], install_id)
+            latest.write_bytes(b"invalid")
+            self.assertEqual(self.portal.obtainium_install_id(self.pkg, result), self.pkg)
 
     def test_obtainium_history_and_explicit_abi(self):
         from bs4 import BeautifulSoup

@@ -64,7 +64,13 @@ def main(project_root: Path, conf: dict) -> None:
             target = (app.get("options") or {}).get("target_arch")
             if target in TARGETS:
                 targets.setdefault(app.get("package") or app.get("package_name"), target)
-        download_list = check_patched_version(package_version_req, patched_dir, architecture, sources, force, targets)
+        for pkg, failed in morphe.listing_failures.items():
+            patch_failures[pkg] = {
+                "target_versions": [], "arch": targets.get(pkg, architecture),
+                "scanned_repos": failed, "applied_repos": [], "attempts": [],
+            }
+        download_list = check_patched_version(package_version_req, patched_dir, architecture, sources, force, targets,
+                                              listing_failed=bool(patch_failures))
 
         download_list = {k: v for k, v in download_list.items() if k in detailed_app_list}
 
@@ -240,7 +246,7 @@ def parse_yaml(conf: dict) -> tuple:
 
     return architecture, striplibs, detailed_app_list, repo_details, low_spec_mode, max_original_packages, max_patched_packages
 
-def check_patched_version(package_req: dict, patched: Path, arch: str, sources: Path, force: bool, targets=None):
+def check_patched_version(package_req: dict, patched: Path, arch: str, sources: Path, force: bool, targets=None, *, listing_failed=False):
     logger.debug(f"\npackage_req:\n{package_req}\n")
     needs_patching = {}
 
@@ -335,6 +341,8 @@ def check_patched_version(package_req: dict, patched: Path, arch: str, sources: 
                     logger.info(f" └── '{pkg}' 'v{version}'")
                 else:
                     logger.info(f"       └── 'Backup no. {i}:' 'v{version}'")
+    elif listing_failed:
+        logger.error(" └── [✗] Nothing queued. Patch discovery failed.")
     else:
         logger.info(" └── [✓] None! All packages are up to date.")
 

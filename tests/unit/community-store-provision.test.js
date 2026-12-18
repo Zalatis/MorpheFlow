@@ -105,3 +105,14 @@ test('legacy provisioning connects the selected patch repository and rejects amb
   assert.throws(()=>buildProvisionConfig({package:pkg,connected_repos:[community,'https://github.com/Example/another']}),/one patch repository per owner/);
   assert.throws(()=>buildProvisionConfig({package:pkg,connected_repos:['https://example.com/foo/bar']}),/Invalid patch repository/);
 });
+
+test('Overview previews only connected selections and distinguishes None from missing options', () => {
+  const {ctx} = createPicker();
+  vm.runInNewContext(read('function configuredPatchPreview', 'function getAppVersionInfo'), ctx);
+  const app = {repos:[community], options:{Other:{patches:{Ignored:{enabled:true}}}}};
+  assert.equal(ctx.configuredPatchPreview(app), null);
+  app.options.Example = {patches:{Selected:{enabled:true}, Disabled:{enabled:false}}};
+  assert.deepEqual([...ctx.configuredPatchPreview(app).map(p=>p.name)], ['Selected']);
+  app.options.Example.patches.Selected.enabled = false;
+  assert.equal(ctx.configuredPatchPreview(app).length, 0);
+});

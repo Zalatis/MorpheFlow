@@ -449,8 +449,8 @@ def download_repo_mpp(owner: str, repo_name: str, log_fn: Any = None) -> Path | 
 def generate_options_via_cli(mpp_path: Path, package: str, target_file: Path, log_fn: Any = None) -> bool:
     """Executes morphe options-create directly on target_file using local .mpp and morphe.jar."""
     jar_path = get_morphe_jar_path()
-    if mpp_path.parent.name.lower() == "morpheapp-morphe-patches":
-        from scripts.desktop import current
+    from scripts.desktop import current, requires_modern_cli
+    if requires_modern_cli(mpp_path):
         _, jar_path = current(PROJECT_ROOT)
     if not jar_path:
         msg = "morphe.jar not found under tools/, cannot run options-create CLI."

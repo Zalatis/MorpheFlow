@@ -94,6 +94,46 @@ class PipelineTests(unittest.TestCase):
             probe.assert_called_once()
             self.assertEqual(plan[self.pkg]["target_versions"], [("22.1", True)])
 
+    def test_community_cli_follows_bundle_manifest(self):
+        m = Morphe.__new__(Morphe)
+        m.project_root = self.root
+        m.morphe_location = self.root / "legacy.jar"
+        m.morphe_location.touch()
+        m.desktop = self.root / "modern.jar"
+        m.repo_details = {}
+        for owner, version in (("hyzor", "2.9.0"), ("legacy", "1.14.1")):
+            folder = self.root / "tools/morphe-data/patches" / f"{owner}-patches"
+            folder.mkdir(parents=True)
+            with ZipFile(folder / "bundle.mpp", "w") as archive:
+                archive.writestr("META-INF/MANIFEST.MF", f"Patcher-Version: {version}\r\n")
+            m.repo_details[owner] = {"owner": owner, "repo_name": "patches"}
+        self.assertEqual(m.cli_for(["legacy"]), m.morphe_location)
+        self.assertEqual(m.cli_for(["hyzor"]), m.desktop)
+        self.assertEqual(m.cli_for(["legacy", "hyzor"]), m.desktop)
+
+    def test_failed_listing_reports_java_cause_and_prevents_partial_build(self):
+        m = Morphe.__new__(Morphe)
+        m.java_bin = "java"
+        m.low_spec_mode = True
+        m.get_cached_repo = lambda repo: self.root / repo
+        m.cli_for = lambda repos: self.root / "desktop.jar"
+        enabled = {self.pkg: {"one": {"bad": "Missing"}, "two": {"good": "Shared"}},
+                   "other.app": {"two": {"good": "Shared"}}}
+
+        def run(cmd, **kwargs):
+            if str(self.root / "bad") in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "Exception\nCaused by: MissingClass\n ... 34 more")
+            return subprocess.CompletedProcess(cmd, 0, "Index: 1\nName: Shared\n")
+
+        with patch("subprocess.run", side_effect=run), self.assertLogs("morphe", "ERROR") as logs:
+            versions = m.get_patch_versions({"bad", "good"}, enabled)
+        self.assertIn("Caused by: MissingClass", logs.output[0])
+        self.assertEqual(m.listing_failures, {self.pkg: ["bad"]})
+        self.assertEqual(set(versions), {"other.app"})
+        with self.assertLogs("main", "ERROR") as summary:
+            main.check_patched_version({}, self.root, "universal", None, True, listing_failed=True)
+        self.assertIn("Patch discovery failed", summary.output[0])
+
     def test_cli_versions_belong_to_their_own_package(self):
         m = Morphe.__new__(Morphe)
         m.java_bin = "java"

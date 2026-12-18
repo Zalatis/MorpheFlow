@@ -70,7 +70,7 @@ test('Obtainium QR pages encode each selected app locally and respect individual
   const ctx = {
     document: {getElementById: () => dialog},
     obtainiumSelectedApps: new Set(['first', 'second']),
-    getAppDisplayName: pkg => pkg,
+    buildObtainiumAppPayload: pkg => ({name: pkg}),
     getObtainiumDeepLink: pkg => 'obtainium://app/' + encodeURIComponent(JSON.stringify({id: pkg}))
   };
   const qr = runInNewContext(js('qrcode.js') + '\nqrcode;', {});
@@ -130,7 +130,7 @@ test('Obtainium HTML feeds extract the base version with or without patch and AB
     state: {configuredApps: []}, morpheCatalogData: null, obtainiumSourceMode: 'edge',
     getFallbackAppName: pkg => pkg, getObtainiumRepoSlug: () => ''
   };
-  runInNewContext(js.slice(js.indexOf('function buildObtainiumAppPayload('), js.indexOf('function openObtainiumQR(')), ctx);
+  runInNewContext(js.slice(js.indexOf('const MICROG_RE ='), js.indexOf('function openObtainiumQR(')), ctx);
   for (const [pkg, version, suffix] of [
     ['de.wetteronline.wetterapp','2026.19','_v1.9.0_patched_arm64-v8a'],
     ['com.google.android.apps.youtube.music','9.35.54','_v2.6.0_patched_armeabi-v7a'],
@@ -148,4 +148,56 @@ test('Obtainium HTML feeds extract the base version with or without patch and AB
     assert.equal(regex.exec(url)?.[Number(settings.matchGroupToUse)], version);
     assert.equal(regex.test(url + '.bak'), false);
   }
+});
+
+test('MicroG-RE uses one official universal APK in single and bulk Obtainium imports', async () => {
+  const {runInNewContext} = await import('node:vm');
+  const js = fs.readFileSync(path.join(ROOT_DIR, 'web/frontend/js/app.js'), 'utf8');
+  const id = 'app.revanced.android.gms';
+  const apps = [{package:'org.example.app', name:'Example'}, {package_name:id}];
+  const ctx = {
+    state:{configuredApps:apps}, morpheCatalogData:null,
+    window:{location:{origin:'https://example.org'}},
+    document:{getElementById:()=>({classList:{add(){}},querySelector:()=>({})})}
+  };
+  runInNewContext(js.slice(js.indexOf('const MICROG_RE ='), js.indexOf('function updateObtainiumExportJson(')),ctx);
+  ctx.renderObtainiumAppsList = ctx.updateObtainiumExportJson = () => {};
+  ctx.openObtainiumModal(true);
+  const link = ctx.getObtainiumDirectDeepLink();
+  assert.ok(link.startsWith('obtainium://app/'));
+  assert.equal(new URL(ctx.getObtainiumRedirectUrl(id)).searchParams.get('r'), link);
+  const app = JSON.parse(decodeURIComponent(link.slice('obtainium://app/'.length)));
+  assert.equal(app.id,id);
+  assert.equal(app.url,'https://github.com/MorpheApp/MicroG-RE');
+  assert.equal(ctx.buildObtainiumAppPayload(id,'github').url,app.url);
+  const filter = new RegExp(JSON.parse(app.additionalSettings).apkFilterRegEx);
+  const variants = ['', '-noicon', '-icon-arm64-v8a', '-icon-armeabi-v7a', '-noicon-arm64-v8a', '-noicon-armeabi-v7a'];
+  assert.deepEqual(variants.filter(v=>filter.test('microg-7.6.2'+v+'.apk')), ['']);
+  ctx.openObtainiumModal();
+  assert.deepEqual(Array.from(ctx.getObtainiumExportPayload().apps,a=>a.id),[id,'org.example.app']);
+  ctx.filterObtainiumApps('microg');
+  ctx.toggleAllObtainiumApps(false);
+  assert.deepEqual(Array.from(ctx.getObtainiumExportPayload().apps,a=>a.id),['org.example.app']);
+  apps.pop();
+  assert.equal(ctx.getObtainiumApps()[0].package,id);
+  assert.equal(apps.length,1);
+});
+
+test('Obtainium exports the installed ID while keeping the original package for feed and file lookup', async () => {
+  const {runInNewContext} = await import('node:vm');
+  const js = fs.readFileSync(path.join(ROOT_DIR, 'web/frontend/js/app.js'), 'utf8');
+  const pkg = 'com.google.android.apps.youtube.music';
+  const id = 'app.morphe.android.apps.youtube.music';
+  const ctx = {
+    window:{location:{origin:'https://example.org'}}, morpheCatalogData:null,
+    state:{configuredApps:[{package:pkg, obtainium_id:id, name:'YouTube Music'}]}
+  };
+  runInNewContext(js.slice(js.indexOf('const MICROG_RE ='), js.indexOf('function updateObtainiumExportJson(')),ctx);
+  const direct = new URL(ctx.getObtainiumRedirectUrl(pkg)).searchParams.get('r');
+  const app = JSON.parse(decodeURIComponent(direct.slice('obtainium://app/'.length)));
+  assert.equal(app.id,id);
+  assert.equal(app.url,'https://example.org/obtainium/' + pkg + '?format=html');
+  const github = ctx.buildObtainiumAppPayload(pkg,'github');
+  assert.equal(github.id,id);
+  assert.ok(new RegExp(JSON.parse(github.additionalSettings).apkFilterRegEx).test(pkg + '_9.35.54_patched.apk'));
 });

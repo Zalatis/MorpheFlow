@@ -34,8 +34,15 @@ def parse_version_tuple(ver_line: str) -> tuple:
 
 class Morphe:
     def cli_for(self, repos):
-        if any(repo.rstrip("/").lower() == "https://github.com/morpheapp/morphe-patches" for repo in repos):
-            return self.desktop
+        from desktop import requires_modern_cli
+
+        for repo in repos:
+            if repo.rstrip("/").lower() == "https://github.com/morpheapp/morphe-patches":
+                return self.desktop
+            details = self.repo_details[repo]
+            bundle = self.get_cached_repo_path(details["owner"], details["repo_name"], repo)
+            if bundle and requires_modern_cli(bundle):
+                return self.desktop
         return self.morphe_location if self.morphe_location.is_file() else self.desktop
 
 
@@ -221,7 +228,7 @@ class Morphe:
             logger.error(f"\n[!] Skipping options for '{owner}/{repo_name}': cache directory does not exist.")
             return None
 
-        cached_repo = next(cached_repo_dir.iterdir(), None)
+        cached_repo = self.get_cached_repo_path(owner, repo_name, repo)
         if cached_repo and "instaprime" in repo_name.lower():
             self.adapt_instaprime_mpp(cached_repo)
         
@@ -1011,6 +1018,7 @@ class Morphe:
     def get_patch_versions(self, enabled_repos: set[str], enabled_patches_per_app: dict[str, dict[str, dict[str, str]]]) -> dict[str, dict[str, dict[str, tuple[str, tuple[int, ...], str]]]]: 
         logger.info(f"\n[*] Searching for patches in {len(enabled_repos)} repos:")
         enabled_patches_per_app_versions = {}
+        failed_repos = set()
 
         for repo in enabled_repos:
             logger.info(f" ├── {repo}")
@@ -1018,6 +1026,7 @@ class Morphe:
             cached_repo = self.get_cached_repo(repo)
 
             if not cached_repo:
+                failed_repos.add(repo)
                 continue
 
             list_cmd = [self.java_bin]
@@ -1073,8 +1082,20 @@ class Morphe:
                                     enabled_patches_per_app_versions.setdefault(app_pkg, {}).setdefault(alias, {})[repo] = (patch_name, (0, 0, 0), '0.0.0')
 
             else:
-                err_msg = result.stderr.strip().splitlines()[-1] if result.stderr else "Unknown error"
-                logger.error(f" │     └── [✗] Repo search failed (exit code {result.returncode}): {err_msg}")
+                lines = (result.stderr or result.stdout or "").strip().splitlines()
+                cause = next((line.strip() for line in reversed(lines) if line.strip().startswith("Caused by:")),
+                             lines[0] if lines else "Unknown error")
+                failed_repos.add(repo)
+                logger.error(" │     └── [✗] Repo search failed (%s, exit code %s): %s",
+                             self.cli_for([repo]).name, result.returncode, cause)
+
+        # Never publish a partial selection if a requested source failed to load.
+        self.listing_failures: dict[str, list[str]] = {}
+        for pkg, aliases in enabled_patches_per_app.items():
+            failed = {repo for sources in aliases.values() for repo in sources if repo in failed_repos}
+            if failed:
+                self.listing_failures[pkg] = sorted(failed)
+                enabled_patches_per_app_versions.pop(pkg, None)
 
         return enabled_patches_per_app_versions
      
@@ -1108,6 +1129,10 @@ class Morphe:
                 pass
 
         for package_name in self.detailed_patch_list:
+            if package_name in getattr(self, 'listing_failures', {}):
+                logger.error("Skipping %s: failed to list patches from %s", package_name,
+                             ", ".join(self.listing_failures[package_name]))
+                continue
             if not enabled_patches_per_app_versions.get(package_name):
                 logger.warning("Skipping %s: no matching enabled patches in connected repositories", package_name)
                 continue
