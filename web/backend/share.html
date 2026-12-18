@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{slug}} · MorpheFlow</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0a0c10;color:#edf2fa;font:16px/1.5 system-ui,sans-serif;color-scheme:dark}
+main{width:min(100%,36rem);margin:7vh auto;padding:1.25rem}
+header{color:#8eafff;font-weight:650;letter-spacing:.04em}
+h1{font-size:2rem;line-height:1.15;overflow-wrap:anywhere;margin:1.3rem 0 .4rem}
+p,small{color:#a7b3c5}p{margin:.5rem 0 1.3rem}
+a{color:#a6c4ff;text-decoration:none;font-weight:600}
+#open{display:block;background:#396ade;color:white;text-align:center;border-radius:12px;padding:.85rem}
+#open:hover{background:#4478eb}
+ul{list-style:none;padding:0;background:#14181e;border:1px solid #29303a;border-radius:14px}
+li{display:flex;align-items:center;gap:1rem;padding:1rem}
+li+li{border-top:1px solid #29303a}
+li div{min-width:0;flex:1;overflow-wrap:anywhere}
+small{display:block;font-size:.81rem}
+footer{display:flex;justify-content:center;padding:.5rem;font-size:.9rem}
+</style>
+<main>
+<header>MorpheFlow / Obtainium</header>
+<h1>{{slug}}</h1>
+<p id="summary">Open this package with Obtainium on Android.</p>
+<noscript>Enable JavaScript to open this package.</noscript>
+<a id="open">Open in Obtainium</a>
+<ul id="apps"></ul>
+<footer><a id="download" download="{{slug}}.json">Download JSON</a></footer>
+</main>
+<script>
+const apps = {{apps}};
+function deepLink(app) {
+  return 'obtainium://app/' + encodeURIComponent(JSON.stringify(app));
+}
+for (const app of apps) {
+  app.url = new URL(app.url, location.origin).href;
+  const item = document.createElement('li');
+  const label = document.createElement('div');
+  label.textContent = app.name;
+  const caption = document.createElement('small');
+  caption.textContent = app.id + ' · ' + new URL(app.url).hostname;
+  label.append(caption);
+  const link = document.createElement('a');
+  link.href = deepLink(app);
+  link.textContent = 'Add';
+  link.setAttribute('aria-label', 'Add ' + app.name);
+  item.append(label, link);
+  document.getElementById('apps').append(item);
+}
+const bulk = document.getElementById('open');
+bulk.href = apps.length === 1 ? deepLink(apps[0]) : 'obtainium://apps/' + encodeURIComponent(JSON.stringify(apps));
+if (apps.length > 1) bulk.textContent = 'Add all ' + apps.length + ' apps to Obtainium';
+document.getElementById('download').href = URL.createObjectURL(new Blob([JSON.stringify({apps}, null, 2)], {type:'application/json'}));
+</script>
+</html>

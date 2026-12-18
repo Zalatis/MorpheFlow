@@ -5484,6 +5484,7 @@ function openObtainiumModal(companionOnly = false) {
   const modal = document.getElementById('modal-obtainium');
   if (!modal) return;
 
+  globalThis.obtainiumShares?.reset();
   const apps = companionOnly ? [MICROG_RE] : getObtainiumApps();
   obtainiumSelectedApps = new Set(apps.map(a => a.package || a.package_name));
   obtainiumFilterQuery = '';
@@ -5659,6 +5660,7 @@ function openObtainiumHelper() {
 }
 
 function updateObtainiumExportJson() {
+  globalThis.obtainiumShares?.selectionChanged();
   const pre = document.getElementById('obtainium-export-pre');
   const countEl = document.getElementById('obtainium-json-app-count');
   const payload = getObtainiumExportPayload();

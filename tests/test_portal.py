@@ -250,3 +250,50 @@ class PortalTests(unittest.TestCase):
                 doc = BeautifulSoup(response.text, "html.parser")
                 self.assertEqual([a["href"] for a in doc.select("a[href]")], [urls[0]])
                 self.assertEqual([f["action"] for f in doc.select("form[action]")], [urls[1]])
+
+    def test_share_lifecycle_and_public_import(self):
+        import json
+        from bs4 import BeautifulSoup
+        self.provision()
+        api = "/api/obtainium-packages"
+        name = "Famille_1"
+        app = {"package": self.pkg, "name": "</script> & Test", "additionalSettings": "{}"}
+        microg = {"package": "app.revanced.android.gms", "name": "MicroG-RE", "additionalSettings": "{}"}
+        payload = {"slug": name, "mode": "edge", "apps": [app, microg]}
+        self.assertTrue(self.client.get(api + "/famille_1/available").json()["available"])
+        self.assertEqual(self.client.post(api, json=payload).status_code, 201)
+        self.assertFalse(self.client.get(api + "/famille_1/available").json()["available"])
+        self.assertEqual(self.client.post(api, json={**payload, "slug": name.lower()}).status_code, 409)
+        self.assertEqual(len(self.client.get(api).json()), 1)
+        public = "/packages/" + name
+        page = self.client.get(public)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("no-store", page.headers["cache-control"])
+        self.assertEqual(self.client.head(public).status_code, 200)
+        self.assertEqual(self.client.post(public).status_code, 405)
+        self.assertNotIn(app["name"], page.text)
+        script = BeautifulSoup(page.content, "html.parser").script.string
+        entries, _ = json.JSONDecoder().raw_decode(script.split("const apps = ")[1])
+        self.assertEqual(entries[0]["url"], "/obtainium/" + self.pkg + "?format=html")
+        self.assertEqual(entries[1]["url"], "https://github.com/MorpheApp/MicroG-RE")
+        self.assertEqual(self.client.post(api, json={**payload, "slug": "taken"}).status_code, 201)
+        self.assertEqual(self.client.put(api + "/" + name, json={**payload, "slug": "taken"}).status_code, 409)
+        update = {**payload, "slug": "new", "apps": [microg]}
+        self.assertEqual(self.client.put(api + "/" + name, json=update).status_code, 200)
+        self.assertEqual(self.client.get(public).status_code, 404)
+        self.assertNotIn(self.pkg, self.client.get("/packages/new").text)
+        self.assertEqual(self.client.delete(api + "/new").status_code, 200)
+        self.assertEqual(self.client.get("/packages/new").status_code, 404)
+        self.assertEqual(self.client.delete(api + "/new").status_code, 404)
+
+    def test_shares_reject_invalid_names_apps_and_cross_origin_requests(self):
+        api = "/api/obtainium-packages"
+        payload = {"slug": "one", "mode": "edge", "apps": [
+            {"package": "app.revanced.android.gms", "name": "MicroG-RE", "additionalSettings": "{}"}
+        ]}
+        for slug in ("", "a/b", "abc?", "..", "a" * 65, "bad name"):
+            self.assertEqual(self.client.post(api, json={**payload, "slug": slug}).status_code, 400)
+        for apps in ([], payload["apps"] * 2, [{**payload["apps"][0], "package": "unknown.app"}]):
+            self.assertEqual(self.client.post(api, json={**payload, "apps": apps}).status_code, 400)
+        self.assertEqual(self.client.post(api, json=payload, headers={"Origin": "https://other.invalid"}).status_code, 403)
+        self.assertEqual(self.client.get(api).json(), [])

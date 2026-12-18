@@ -22,8 +22,10 @@ from . import config_manager as config
 from . import mutex
 from . import options_manager as options
 from .runner import runner
+from . import shares
 
 router = APIRouter()
+router.include_router(shares.router)
 logger = logging.getLogger(__name__)
 OFFICIAL_REPO = "https://github.com/MorpheApp/morphe-patches"
 PATH = "/api/catalog/provision"

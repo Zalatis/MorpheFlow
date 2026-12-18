@@ -78,8 +78,8 @@
   <!-- Google Fonts: Geist & Geist Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="preload" as="style" href="css/morphe.css?v=2.4.4-6">
-  <link rel="stylesheet" href="css/morphe.css?v=2.4.4-6">
+  <link rel="preload" as="style" href="css/morphe.css?v=2.4.4-7">
+  <link rel="stylesheet" href="css/morphe.css?v=2.4.4-7">
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=block" />
 </head>
@@ -887,6 +887,24 @@
           <!-- Dynamically populated with app rows and direct Obtainium links -->
         </div>
 
+        <section id="obtainium-shares" hidden aria-label="Shared packages">
+          <div class="share-bar">
+            <button type="button" class="btn btn-primary btn-sm" id="share-new">Share this package</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="share-manage" aria-controls="share-list" aria-expanded="false">Manage packages</button>
+          </div>
+          <form id="share-editor" hidden>
+            <label for="share-name" id="share-title">New package</label>
+            <div class="share-url"><span id="share-prefix"></span><input id="share-name" required maxlength="64" placeholder="my-apps" autocomplete="off" spellcheck="false" aria-describedby="share-status"></div>
+            <small>Anyone with this link can see and import the selected apps. Use letters, numbers, hyphens or underscores.</small>
+            <div class="share-bar">
+              <button type="submit" class="btn btn-primary btn-sm" id="share-save" disabled>Create link</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="share-cancel">Cancel</button>
+            </div>
+          </form>
+          <div id="share-status" role="status" aria-live="polite"></div>
+          <div id="share-list" hidden></div>
+        </section>
+
         <!-- Edge Worker Feed Note -->
         <div id="obtainium-note-edge" style="padding: 0.625rem 0.75rem; background: var(--surface-sunken); border: 1px solid var(--border-hairline); border-radius: var(--radius-sm); margin-bottom: 0.875rem; display: flex; align-items: flex-start; gap: 0.5rem;">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--accent-base); flex-shrink: 0; margin-top: 0.125rem;"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
@@ -1290,6 +1308,7 @@
 
   <!-- Client Application Logic -->
   <script src="js/qrcode.js?v=2.0.4"></script>
-  <script src="js/app.js?v=2.4.4-11"></script>
+  <script src="js/app.js?v=2.4.4-12"></script>
+  <script src="js/obtainium-shares.js?v=1"></script>
 </body>
 </html>
