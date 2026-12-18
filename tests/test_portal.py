@@ -173,7 +173,7 @@ class PortalTests(unittest.TestCase):
             get.return_value = {"download_url": f"/files/{self.pkg}/../secret.apk"}
             self.assertEqual(self.client.get("/api/download/" + self.pkg).status_code, 404)
 
-    def test_obtainium_install_id_uses_selected_variant_and_refreshes_on_rebuild(self):
+    def test_obtainium_install_id_follows_published_apk_and_refreshes_on_rebuild(self):
         from zipfile import ZipFile
         from xml.etree.ElementTree import fromstring
 
@@ -182,9 +182,9 @@ class PortalTests(unittest.TestCase):
         old = folder / "1" / f"{self.pkg}_1_patched_universal.apk"
         old.parent.mkdir(parents=True)
         old.write_bytes(b"old")
-        latest = folder / "2" / "variants" / f"{self.pkg}_2_patched_arm64-v8a.apk"
+        latest = folder / "2" / f"{self.pkg}_2_patched_arm64-v8a.apk"
         latest.parent.mkdir(parents=True)
-        result = {"download_url": f"/files/{self.pkg}/1/{old.name}"}
+        result = {"download_url": f"/files/{self.pkg}/2/{latest.name}"}
 
         with (patch.object(self.config, "get_last_patch_result", return_value=result),
               patch("pyaxmlparser.axmlprinter.AXMLPrinter") as parser):
@@ -217,7 +217,7 @@ class PortalTests(unittest.TestCase):
         (base / "2026.19/variants/unrelated.apk").write_bytes(b"ignore")
         url = f"/obtainium/{self.pkg}?format=html"
         with (
-            patch.object(self.config, "get_last_patch_result", return_value={"download_url": old}),
+            patch.object(self.config, "get_last_patch_result", return_value={"download_url": arm64}),
             patch("web.backend.main.PROJECT_ROOT", self.root),
         ):
             for arch, expected in [("", arm64), ("armeabi-v7a", arm32), ("arm64-v8a", arm64), ("universal", old)]:
@@ -232,3 +232,21 @@ class PortalTests(unittest.TestCase):
             self.assertEqual(self.client.get(arm64).content, b"arm64-v8a")
             self.assertEqual(self.client.get(url + "&arch=unknown").status_code, 400)
             self.assertEqual(self.client.get(f"/files/{self.pkg}/2026.19/unrelated.apk").status_code, 404)
+
+    def test_obtainium_prefers_published_build_over_higher_archived_version(self):
+        from bs4 import BeautifulSoup
+        pkg = "com.google.android.youtube"
+        urls = []
+        for version in ("21.35.448", "21.50.522"):
+            folder = self.config.PATCHED_DIR / pkg / version
+            folder.mkdir(parents=True)
+            name = f"{pkg}_{version}_v2.6.0_patched_universal.apk"
+            (folder / name).write_bytes(b"apk")
+            urls.append(f"/files/{pkg}/{version}/{name}")
+
+        with patch.object(self.config, "get_last_patch_result", return_value={"download_url": urls[0]}):
+            for arch in ("", "universal", "arm64-v8a"):
+                response = self.client.get(f"/obtainium/{pkg}?format=html&arch={arch}")
+                doc = BeautifulSoup(response.text, "html.parser")
+                self.assertEqual([a["href"] for a in doc.select("a[href]")], [urls[0]])
+                self.assertEqual([f["action"] for f in doc.select("form[action]")], [urls[1]])

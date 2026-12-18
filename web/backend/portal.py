@@ -268,10 +268,15 @@ def _feed_selection(package, arch=None, result=None):
     if not candidates:
         raise HTTPException(404, "No compatible APK for this architecture")
 
+    # A rebuild may intentionally return to a lower, patch-compatible version.
+    # Prefer the same release as Overview, including its alternate ABI files.
+    published_version = primary.split("/")[1]
+
     def priority(path):
         version = path.split("/")[1]
         abi = files[path]
-        return (_release_key(version), path == primary, abi == "universal", abi == "arm64-v8a", path)
+        return (version == published_version, path == primary, _release_key(version),
+                abi == "universal", abi == "arm64-v8a", path)
 
     ordered = {path: files[path] for path in sorted(files, key=priority, reverse=True)}
     return max(candidates, key=priority), ordered
