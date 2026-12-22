@@ -364,12 +364,16 @@ MorpheFlow provides native first-class support for [Obtainium](https://github.co
 4. *Private Repository Support*: If your GitHub build repository is private, create a GitHub Personal Access Token (PAT) with `read-only` contents permission and add it once in **Obtainium Settings > GitHub**.
 5. Obtainium will now automatically poll, download, and update all your patched apps silently in the background!
 
-**Tracking patched builds:** MorpheFlow's server feeds expose a SHA-256-based build
-identifier for the selected APK. Rebuilding the same upstream version, changing
-patches or switching to a different compatible ABI therefore triggers an update
-when the APK contents change, regardless of the filename. The GitHub release
-mode tracks the primary published APK's fingerprint in the release title. MicroG-RE
-continues using its upstream version.
+**Tracking patched builds:** Self-hosted MorpheFlow feeds expose a calendar
+version (for example `v2026.12.20.1`) for the selected APK. The date comes from
+the APK's modification time (UTC). A per-package daily counter is allocated the
+first time each distinct SHA-256 fingerprint is seen and persisted in
+`tools/morpheflow-data/state/obtainium-builds.sqlite3`. Rebuilding, changing
+patches or changing ABI gives different bytes a different version, regardless of
+the filename; identical bytes retain their original version. Older hash-based
+imports remain supported, but re-import to display calendar versions. GitHub
+release and Cloudflare Worker feeds still support fingerprint versions.
+MicroG-RE continues using its upstream version.
 
 For existing Obtainium entries, import the updated configuration from MorpheFlow
 and install/update once through Obtainium to establish the correct tracked build.

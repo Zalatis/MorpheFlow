@@ -144,17 +144,21 @@ test('Obtainium HTML feeds extract the published build identity regardless of ve
     const settings = JSON.parse(config.additionalSettings);
     const token = 'mf-' + 'a'.repeat(64);
     const filename = pkg + '_' + version + suffix + '.apk';
-    const url = 'https://example.org/files/' + pkg + '/' + version + '/' + filename + '?build=' + token + '/' + filename;
+    const calendar = 'v2026.12.20.1';
+    const url = 'https://example.org/files/' + pkg + '/' + version + '/' + filename + '?build=' + token + '/' + calendar + '/' + filename;
     assert.equal(new URL(url).pathname, '/files/' + pkg + '/' + version + '/' + filename);
     const regex = new RegExp(settings.versionExtractionRegEx);
     assert.ok(new RegExp(settings.apkFilterRegEx).test(url));
-    assert.equal(regex.exec(url)?.[Number(settings.matchGroupToUse)], token);
-    assert.equal(regex.exec(token)?.[1], token);
+    assert.equal(regex.exec(url)?.[Number(settings.matchGroupToUse)], calendar);
+    assert.equal(regex.exec(calendar)?.[1], calendar);
+    assert.equal(regex.exec(url.replace('/' + calendar + '/', '/'))?.[1], token);
+    // Previous imports still see the same fingerprint even with the calendar segment.
+    assert.equal(/(mf-[a-f0-9]{64})(?=\/|$)/.exec(url)?.[1], token);
     assert.equal(settings.installedVersionMatch, 'off');
     assert.equal(settings.versionDetection, false);
     assert.equal(settings.versionSource, 'regex');
     assert.equal(new RegExp(settings.apkFilterRegEx).test(url + '.bak'), false);
-    assert.notEqual(regex.exec(url.replace(token, 'mf-' + 'b'.repeat(64)))?.[1], token);
+    assert.notEqual(regex.exec(url.replace(calendar, 'v2026.12.20.2'))?.[1], calendar);
   }
 });
 

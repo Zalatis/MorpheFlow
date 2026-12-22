@@ -5387,7 +5387,7 @@ function buildObtainiumAppPayload(pkg, mode = obtainiumSourceMode) {
     const origin = window.location.origin;
     const additionalSettings = JSON.stringify({
       versionSource: 'regex',
-      versionExtractionRegEx: '(mf-[a-f0-9]{64})(?=/|$)',
+      versionExtractionRegEx: '(v[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}\\.[1-9][0-9]*|mf-[a-f0-9]{64}(?!/v[0-9]{4}\\.))(?=/|$)',
       matchGroupToUse: '1',
       apkFilterRegEx: '\\.apk$',
       installedVersionMatch: 'off',

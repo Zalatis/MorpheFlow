@@ -147,7 +147,7 @@ def package_page(slug: str):
             settings = json.loads(entry["additionalSettings"])
             settings.update(installedVersionMatch="off", versionDetection=False)
             if not repo:
-                settings.update(versionSource="regex", versionExtractionRegEx=r"(mf-[a-f0-9]{64})(?=/|$)",
+                settings.update(versionSource="regex", versionExtractionRegEx=r"(v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*|mf-[a-f0-9]{64}(?!/v[0-9]{4}\.))(?=/|$)",
                                 matchGroupToUse="1", apkFilterRegEx=r"\.apk$")
             else:
                 settings.update(versionExtractionRegEx=r"(mf-[a-f0-9]{64}|[0-9][0-9a-zA-Z._-]*)$",

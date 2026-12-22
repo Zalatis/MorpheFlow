@@ -5,6 +5,9 @@ import json
 import logging
 import os
 import re
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
 from functools import lru_cache
 from html import escape
 from pathlib import Path
@@ -374,7 +377,7 @@ def _apk_sha256(path, device, inode, size, mtime_ns, ctime_ns):
         return hashlib.file_digest(apk, "sha256").hexdigest()
 
 
-def _artifact_token(relative):
+def _artifact_identity(relative):
     root = config.PATCHED_DIR.resolve()
     parts = relative.split("/")
     if len(parts) != 3 or any(part in ("", ".", "..") or "\\" in part for part in parts):
@@ -386,10 +389,51 @@ def _artifact_token(relative):
         raise HTTPException(404, "APK not found")
     try:
         stat = path.stat()
-        return "mf-" + _apk_sha256(path, stat.st_dev, stat.st_ino, stat.st_size,
-                                   stat.st_mtime_ns, stat.st_ctime_ns)
+        token = "mf-" + _apk_sha256(path, stat.st_dev, stat.st_ino, stat.st_size,
+                                  stat.st_mtime_ns, stat.st_ctime_ns)
+        return token, stat.st_mtime_ns
     except OSError:
         raise HTTPException(404, "APK no longer available")
+
+
+def _artifact_token(relative):
+    return _artifact_identity(relative)[0]
+
+
+def obtainium_build_version(package, token, mtime_ns):
+    """Allocate one persistent calendar version per package and APK fingerprint."""
+    day = datetime.fromtimestamp(mtime_ns / 1_000_000_000, timezone.utc).strftime("%Y.%m.%d")
+    folder = config.DATA_DIR / "state"
+    folder.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(folder / "obtainium-builds.sqlite3", timeout=15)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS builds (
+            package TEXT NOT NULL, token TEXT NOT NULL, day TEXT NOT NULL,
+            sequence INTEGER NOT NULL,
+            PRIMARY KEY(package, token), UNIQUE(package, day, sequence)
+        )""")
+        # Serialize first-time allocations across processes, not just threads.
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT day, sequence FROM builds WHERE package=? AND token=?",
+                         (package, token)).fetchone()
+        if row is None:
+            sequence = db.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM builds WHERE package=? AND day=?",
+                                  (package, day)).fetchone()[0]
+            db.execute("INSERT INTO builds VALUES (?, ?, ?, ?)", (package, token, day, sequence))
+            row = (day, sequence)
+        return f"v{row[0]}.{row[1]}"
+
+
+def validate_obtainium_build(relative, build):
+    """Accept historical digest links and new calendar-version links."""
+    token, mtime_ns = _artifact_identity(relative)
+    package, _, name = relative.split("/")
+    if build == f"{token}/{name}":
+        return
+    if not build.startswith(token + "/"):
+        raise HTTPException(404, "Build changed; refresh the Obtainium feed")
+    version = obtainium_build_version(package, token, mtime_ns)
+    if build != f"{token}/{version}/{name}":
+        raise HTTPException(404, "Build changed; refresh the Obtainium feed")
 
 
 @router.api_route("/obtainium/{package}/artifact/{token}/{version}/{name}", methods=["GET", "HEAD"])
@@ -413,14 +457,15 @@ def obtainium_page(package: str, arch: str | None = None):
         url = "/files/" + quote(path, safe="/")
         label = f"{escape(version)} · {files[path]}"
         if path == selected:
-            token = _artifact_token(path)
+            token, mtime_ns = _artifact_identity(path)
+            build_version = obtainium_build_version(package, token, mtime_ns)
             # Keep the existing public /files/<package>/<version>/<name>.apk
             # path: reverse proxies may allow exactly that path and reject new
             # endpoints. The query ends in the original APK name so existing
             # Obtainium URL filters and build-token regexes still match.
-            alias = f"{url}?build={token}/{quote(name, safe='')}"
+            alias = f"{url}?build={token}/{build_version}/{quote(name, safe='')}"
             action = f'<a href="{alias}" download>{escape(name)}</a>'
-            label += " · Obtainium"
+            label += f" · Obtainium {build_version}"
         else:
             action = (f'<form method="get" action="{url}">'
                       f'<button type="submit">{escape(name)}</button></form>')

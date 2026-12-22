@@ -264,9 +264,12 @@ class PortalTests(unittest.TestCase):
 
     def test_obtainium_tracks_contents_independent_of_version_naming_or_arch(self):
         import hashlib
+        import os
+        from datetime import datetime, timezone
         from bs4 import BeautifulSoup
         from zipfile import ZipFile
 
+        day = datetime(2026, 12, 20, 12, tzinfo=timezone.utc).timestamp()
         result = {}
         def publish(version, name, abi, content):
             folder = self.config.PATCHED_DIR / self.pkg / version
@@ -275,6 +278,7 @@ class PortalTests(unittest.TestCase):
             with ZipFile(file, "w") as archive:
                 archive.writestr("AndroidManifest.xml", "<manifest/>")
                 archive.writestr(f"lib/{abi}/test.so", content)
+            os.utime(file, (day, day))
             result["download_url"] = f"/files/{self.pkg}/{version}/{name}"
             return file
 
@@ -290,6 +294,10 @@ class PortalTests(unittest.TestCase):
             first = publish("2026-beta", "custom build.apk", "arm64-v8a", b"v2.6.0")
             old = link("arm64-v8a")
             self.assertIn("mf-" + hashlib.sha256(first.read_bytes()).hexdigest(), old)
+            self.assertIn("/v2026.12.20.1/", old)
+            old_digest_link = old.replace("/v2026.12.20.1/", "/")
+            self.assertEqual(self.client.get(old_digest_link).content, first.read_bytes())
+            self.assertEqual(self.client.get(old.replace("/v2026.12.20.1/", "/v2026.12.20.9/")).status_code, 404)
             self.assertEqual(link(), old)
             self.assertTrue(old.startswith(f"/files/{self.pkg}/2026-beta/custom%20build.apk?build=mf-"))
             self.assertTrue(old.endswith("/custom%20build.apk"))
@@ -300,6 +308,8 @@ class PortalTests(unittest.TestCase):
             second = publish("2026-beta", "custom build.apk", "arm64-v8a", b"v2.7.0")
             updated = link()
             self.assertNotEqual(updated, old)
+            self.assertIn("/v2026.12.20.2/", updated)
+            self.assertEqual(self.client.get(old_digest_link).status_code, 404)
             self.assertEqual(self.client.get(old).status_code, 404)
             self.assertEqual(self.client.head(old).status_code, 404)
             self.assertEqual(self.client.get(updated).content, second.read_bytes())
@@ -307,7 +317,27 @@ class PortalTests(unittest.TestCase):
             third = publish("r1", "release-32.apk", "armeabi-v7a", b"v2.7.0")
             different_abi = link("armeabi-v7a")
             self.assertNotEqual(different_abi, updated)
+            self.assertIn("/v2026.12.20.3/", different_abi)
             self.assertEqual(self.client.get(different_abi).content, third.read_bytes())
+
+    def test_obtainium_calendar_versions_are_stable_daily_and_per_package(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import datetime, timezone
+
+        day = int(datetime(2026, 12, 20, 12, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+        tomorrow = day + 86_400_000_000_000
+        def allocate(digest, timestamp=day, pkg=self.pkg):
+            return self.portal.obtainium_build_version(pkg, "mf-" + digest * 64, timestamp)
+
+        self.assertEqual(allocate("a"), "v2026.12.20.1")
+        self.assertEqual(allocate("b"), "v2026.12.20.2")
+        self.assertEqual(allocate("a", tomorrow), "v2026.12.20.1")
+        self.assertEqual(allocate("c", tomorrow), "v2026.12.21.1")
+        self.assertEqual(allocate("a", pkg="org.other.app"), "v2026.12.20.1")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            versions = list(pool.map(allocate, ["d", "e", "f", "0"]))
+        self.assertEqual(set(versions), {f"v2026.12.20.{i}" for i in range(3, 7)})
+        self.assertEqual(allocate("d"), versions[0])
 
     def test_share_lifecycle_and_public_import(self):
         import json

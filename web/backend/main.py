@@ -896,9 +896,7 @@ async def serve_patched_files(request: Request, subpath: str = "") -> Response:
     # fingerprint. Ordinary manual downloads remain unchanged.
     build = request.query_params.get("build")
     if build is not None:
-        expected = f"{portal._artifact_token(subpath)}/{subpath.rsplit('/', 1)[-1]}"
-        if build != expected:
-            raise HTTPException(404, "Build changed; refresh the Obtainium feed")
+        portal.validate_obtainium_build(subpath, build)
 
     patched_root = (PROJECT_ROOT / "apps" / "patched").resolve()
     target_path = (patched_root / subpath.strip("/")).resolve()
