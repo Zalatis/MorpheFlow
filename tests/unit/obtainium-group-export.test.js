@@ -143,7 +143,9 @@ test('Obtainium HTML feeds extract the published build identity regardless of ve
     const config = JSON.parse(decodeURIComponent(link.slice('obtainium://app/'.length)));
     const settings = JSON.parse(config.additionalSettings);
     const token = 'mf-' + 'a'.repeat(64);
-    const url = 'https://example.org/obtainium/' + pkg + '/artifact/' + token + '/' + version + '/' + pkg + '_' + version + suffix + '.apk';
+    const filename = pkg + '_' + version + suffix + '.apk';
+    const url = 'https://example.org/files/' + pkg + '/' + version + '/' + filename + '?build=' + token + '/' + filename;
+    assert.equal(new URL(url).pathname, '/files/' + pkg + '/' + version + '/' + filename);
     const regex = new RegExp(settings.versionExtractionRegEx);
     assert.ok(new RegExp(settings.apkFilterRegEx).test(url));
     assert.equal(regex.exec(url)?.[Number(settings.matchGroupToUse)], token);

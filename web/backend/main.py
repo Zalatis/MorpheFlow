@@ -891,6 +891,15 @@ async def serve_patched_files(request: Request, subpath: str = "") -> Response:
     - Files: Serves APKs as downloadable attachments and JSON files inline for viewing
       (or attachment if ?download=1).
     """
+    # Optional Obtainium build identity on the existing public APK route.
+    # A replacement at the same filename must not be delivered under an old
+    # fingerprint. Ordinary manual downloads remain unchanged.
+    build = request.query_params.get("build")
+    if build is not None:
+        expected = f"{portal._artifact_token(subpath)}/{subpath.rsplit('/', 1)[-1]}"
+        if build != expected:
+            raise HTTPException(404, "Build changed; refresh the Obtainium feed")
+
     patched_root = (PROJECT_ROOT / "apps" / "patched").resolve()
     target_path = (patched_root / subpath.strip("/")).resolve()
 

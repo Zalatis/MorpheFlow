@@ -24,7 +24,7 @@ The self-hosted API saves overrides in `app_sources.yaml`. For direct URLs set `
 - Universal means no native libraries or support for both ARM ABIs. It does not imply x86 support. If the universal build fails, each ARM ABI is attempted independently. The first successful file is primary. A second success goes to the version's `variants/` directory. Manual targets skip automatic fallback. See `target_architectures.json` for saved overrides.
 - The application card uses the recorded CLI requirement when the connected repositories still match. The patch bundle version is read from the build registry. Older entries may have no metadata. Rebuild to populate missing fields.
 - Batch requests use one pipeline lock. Low-spec mode processes apps sequentially. The console reports individual failures even when other apps succeed.
-- Keep the administrative API behind authentication. If sharing packages, allow only the intended download paths at the proxy. The stable routes are `/api/download/{package}`, `/obtainium/{package}?format=html`, the corresponding APK under `/files/`, and `/api/gmscore/download`. Do not expose directory listings or configuration.
+- Keep the administrative API behind authentication. If sharing packages, allow only the intended download paths at the proxy. The stable routes are `/api/download/{package}`, `/obtainium/{package}?format=html`, the corresponding APK under `/files/` (including its optional `?build=…` fingerprint query), and `/api/gmscore/download`. Do not expose directory listings or configuration.
 
 ## Local verification
 

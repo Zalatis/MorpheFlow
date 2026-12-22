@@ -414,7 +414,11 @@ def obtainium_page(package: str, arch: str | None = None):
         label = f"{escape(version)} · {files[path]}"
         if path == selected:
             token = _artifact_token(path)
-            alias = f"/obtainium/{quote(package, safe='')}/artifact/{token}/{quote(version, safe='')}/{quote(name, safe='')}"
+            # Keep the existing public /files/<package>/<version>/<name>.apk
+            # path: reverse proxies may allow exactly that path and reject new
+            # endpoints. The query ends in the original APK name so existing
+            # Obtainium URL filters and build-token regexes still match.
+            alias = f"{url}?build={token}/{quote(name, safe='')}"
             action = f'<a href="{alias}" download>{escape(name)}</a>'
             label += " · Obtainium"
         else:
