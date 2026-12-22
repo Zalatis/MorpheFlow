@@ -43,7 +43,7 @@ test('Clean Release Generator: generate_release_notes.py produces compliant titl
   const notes = fs.readFileSync(outNotes, 'utf8');
 
   // 1. Release Title format: {App Name} v{Version}
-  assert.equal(title, 'Projectivy Launcher v4.73', 'Release title must match {App Name} v{Version}');
+  assert.match(title, /^Projectivy Launcher v4\.73 mf-[a-f0-9]{64}$/);
 
   // 2. 1-Click Obtainium link at top
   assert.ok(notes.includes('Instant 1-Click Install in Obtainium'), 'Release notes must feature Obtainium section at top');

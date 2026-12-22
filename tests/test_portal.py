@@ -168,7 +168,9 @@ class PortalTests(unittest.TestCase):
             patch.object(self.config, "get_last_patch_result", return_value={"download_url": url}) as get,
             patch("web.backend.main.PROJECT_ROOT", self.root),
         ):
-            self.assertIn(url, self.client.get("/obtainium/" + self.pkg + "?format=html").text)
+            from bs4 import BeautifulSoup
+            doc = BeautifulSoup(self.client.get("/obtainium/" + self.pkg + "?format=html").text, "html.parser")
+            self.assertEqual(self.client.get(doc.select_one("a[href]")["href"]).content, b"fixture")
             self.assertEqual(self.client.get("/api/download/" + self.pkg).content, b"fixture")
             get.return_value = {"download_url": f"/files/{self.pkg}/../secret.apk"}
             self.assertEqual(self.client.get("/api/download/" + self.pkg).status_code, 404)
@@ -224,7 +226,11 @@ class PortalTests(unittest.TestCase):
                 page = self.client.get(url + "&arch=" + arch)
                 self.assertEqual(page.status_code, 200)
                 doc = BeautifulSoup(page.text, "html.parser")
-                self.assertEqual([a["href"] for a in doc.select("a[href]")], [expected])
+                links = doc.select("a[href]")
+                self.assertEqual(len(links), 1)
+                self.assertTrue(links[0]["href"].endswith(expected.removeprefix(f"/files/{self.pkg}")))
+                self.assertEqual(self.client.get(links[0]["href"]).content, self.client.get(expected).content)
+                self.assertEqual(self.client.head(links[0]["href"]).status_code, 200)
                 self.assertEqual({f["action"] for f in doc.select("form[action]")}, {arm32, arm64, old} - {expected})
                 self.assertNotIn("unrelated", page.text)
             self.assertEqual(self.client.head(arm32).status_code, 200)
@@ -248,8 +254,51 @@ class PortalTests(unittest.TestCase):
             for arch in ("", "universal", "arm64-v8a"):
                 response = self.client.get(f"/obtainium/{pkg}?format=html&arch={arch}")
                 doc = BeautifulSoup(response.text, "html.parser")
-                self.assertEqual([a["href"] for a in doc.select("a[href]")], [urls[0]])
+                links = doc.select("a[href]")
+                self.assertEqual(len(links), 1)
+                self.assertTrue(links[0]["href"].endswith(urls[0].removeprefix(f"/files/{pkg}")))
                 self.assertEqual([f["action"] for f in doc.select("form[action]")], [urls[1]])
+
+    def test_obtainium_tracks_contents_independent_of_version_naming_or_arch(self):
+        import hashlib
+        from bs4 import BeautifulSoup
+        from zipfile import ZipFile
+
+        result = {}
+        def publish(version, name, abi, content):
+            folder = self.config.PATCHED_DIR / self.pkg / version
+            folder.mkdir(parents=True, exist_ok=True)
+            file = folder / name
+            with ZipFile(file, "w") as archive:
+                archive.writestr("AndroidManifest.xml", "<manifest/>")
+                archive.writestr(f"lib/{abi}/test.so", content)
+            result["download_url"] = f"/files/{self.pkg}/{version}/{name}"
+            return file
+
+        def link(arch=""):
+            page = self.client.get(f"/obtainium/{self.pkg}?format=html&arch={arch}")
+            self.assertEqual(page.status_code, 200)
+            links = BeautifulSoup(page.content, "html.parser").select("a[href]")
+            self.assertEqual(len(links), 1)
+            return links[0]["href"]
+
+        with (patch.object(self.config, "get_last_patch_result", return_value=result),
+              patch("web.backend.main.PROJECT_ROOT", self.root)):
+            first = publish("2026-beta", "custom build.apk", "arm64-v8a", b"v2.6.0")
+            old = link("arm64-v8a")
+            self.assertIn("mf-" + hashlib.sha256(first.read_bytes()).hexdigest(), old)
+            self.assertEqual(link(), old)
+            self.assertEqual(self.client.get(old).content, first.read_bytes())
+            self.assertEqual(self.client.get(f"/obtainium/{self.pkg}?arch=armeabi-v7a").status_code, 404)
+            second = publish("2026-beta", "custom build.apk", "arm64-v8a", b"v2.7.0")
+            updated = link()
+            self.assertNotEqual(updated, old)
+            self.assertEqual(self.client.get(old).status_code, 404)
+            self.assertEqual(self.client.get(updated).content, second.read_bytes())
+            third = publish("r1", "release-32.apk", "armeabi-v7a", b"v2.7.0")
+            different_abi = link("armeabi-v7a")
+            self.assertNotEqual(different_abi, updated)
+            self.assertEqual(self.client.get(different_abi).content, third.read_bytes())
 
     def test_share_lifecycle_and_public_import(self):
         import json
@@ -276,6 +325,9 @@ class PortalTests(unittest.TestCase):
         entries, _ = json.JSONDecoder().raw_decode(script.split("const apps = ")[1])
         self.assertEqual(entries[0]["url"], "/obtainium/" + self.pkg + "?format=html")
         self.assertEqual(entries[1]["url"], "https://github.com/MorpheApp/MicroG-RE")
+        self.assertEqual(json.loads(entries[0]["additionalSettings"])["installedVersionMatch"], "off")
+        self.assertFalse(json.loads(entries[0]["additionalSettings"])["versionDetection"])
+        self.assertEqual(json.loads(entries[1]["additionalSettings"]), {})
         self.assertEqual(self.client.post(api, json={**payload, "slug": "taken"}).status_code, 201)
         self.assertEqual(self.client.put(api + "/" + name, json={**payload, "slug": "taken"}).status_code, 409)
         update = {**payload, "slug": "new", "apps": [microg]}

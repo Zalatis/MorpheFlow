@@ -87,7 +87,7 @@ test('Obtainium Filter: Frontend app.js, Worker router.ts, and Python helper use
   assert.match(appJs, /filterReleaseTitlesByRegEx:\s*`\(\$\{ciPkg\}\|\$\{ciName\}\)`/);
   assert.match(appJs, /apkFilterRegEx:\s*`\^\$\{ciPkg\}_`/);
   assert.match(appJs, /releaseTitleAsVersion:\s*true/);
-  assert.match(appJs, /versionExtractionRegEx:\s*'v\?\(\[0-9\]\[0-9a-zA-Z\._-\]\+\)\$'/);
+  assert.ok(appJs.includes("versionExtractionRegEx: '(mf-[a-f0-9]{64}|[0-9][0-9a-zA-Z._-]*)$'"));
   assert.match(appJs, /matchGroupToUse:\s*'1'/);
 
   // Verify router.ts has updated formula

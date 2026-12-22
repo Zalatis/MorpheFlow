@@ -213,7 +213,7 @@ def main():
     direct_download_url = f"https://github.com/{repo}/releases/download/{tag}/{filename}"
 
     # Standard clean title format: {App Name} v{Version}
-    title = f"{app_name} v{version}"
+    title = f"{app_name} v{version}" + (f" mf-{sha256}" if sha256 else "")
 
     # Generate Markdown Notes
     notes = f"""# 🚀 {app_name} v{version}

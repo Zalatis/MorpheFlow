@@ -1024,6 +1024,23 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
     });
   }
 
+  // Versioned edge links are bound to the exact published record.
+  const obtainiumToken = async (app: PatchedAppRecord) => {
+    if (app.sha256 && /^[a-f0-9]{64}$/i.test(app.sha256)) return 'mf-' + app.sha256.toLowerCase();
+    const identity = JSON.stringify([app.package, app.version, app.arch, app.filename, app.size_bytes, app.patched_at, app.download_url]);
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity));
+    return 'mf-' + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+  };
+  const edgeArtifact = path.match(/^\/obtainium\/([^/]+)\/artifact\/(mf-[a-f0-9]{64})\/([^/]+)$/);
+  if (edgeArtifact && (method === 'GET' || method === 'HEAD')) {
+    const [, encodedPkg, token, encodedFilename] = edgeArtifact;
+    const pkg = decodeURIComponent(encodedPkg);
+    const filename = decodeURIComponent(encodedFilename);
+    const patched = (await storage.listPatchedApps()).find(a => a.package === pkg && a.filename === filename);
+    if (!patched || token !== await obtainiumToken(patched)) return json({ error: 'Build changed; refresh the Obtainium feed' }, 404);
+    return Response.redirect(`https://${url.host}/api/download/${encodeURIComponent(pkg)}/${encodeURIComponent(filename)}`, 302);
+  }
+
   // 3b. Obtainium Bulk Export: GET /api/obtainium/export or /obtainium/export
   if ((path === '/api/obtainium/export' || path === '/obtainium/export') && method === 'GET') {
     const rawPackages = await storage.listPackages();
@@ -1066,7 +1083,9 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
           filterReleaseTitlesByRegEx: `(${ciPkg}|${ciName})`,
           apkFilterRegEx: `^${ciPkg}_`,
           releaseTitleAsVersion: true,
-          versionExtractionRegEx: 'v?([0-9][0-9a-zA-Z._-]+)$',
+          versionExtractionRegEx: '(mf-[a-f0-9]{64}|[0-9][0-9a-zA-Z._-]*)$',
+          installedVersionMatch: 'off',
+          versionDetection: false,
           matchGroupToUse: '1',
           sortMethodChoice: 'date',
         }),
@@ -1101,17 +1120,14 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
 
     const appName = resolveAppName(pkg, (configPkg as any)?.name || configPkg?.package_name);
 
-    const ciPkg = toCaseInsensitiveRegexPattern(pkg);
-    const ciName = toCaseInsensitiveRegexPattern(appName);
     const additionalSettings = JSON.stringify({
-      fallbackToOlderReleases: true,
-      includePrereleases: true,
-      filterReleaseTitlesByRegEx: `(${ciPkg}|${ciName})`,
-      apkFilterRegEx: `^${ciPkg}_`,
-      releaseTitleAsVersion: true,
-      versionExtractionRegEx: 'v?([0-9][0-9a-zA-Z._-]+)$',
+      versionSource: 'regex',
+      versionExtractionRegEx: '(mf-[a-f0-9]{64})(?=/|$)',
       matchGroupToUse: '1',
-      sortMethodChoice: 'date',
+      apkFilterRegEx: '\\.apk$',
+      installedVersionMatch: 'off',
+      versionDetection: false,
+      autoCheckForUpdates: true,
     });
 
     // If browser/direct download requested with ?download=1
@@ -1131,8 +1147,7 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
     if (acceptsHtml) {
       const isCompiled = Boolean(patched);
       const ver = patched?.version ? (patched.version.startsWith('v') ? patched.version : `v${patched.version}`) : '1.0.0';
-      const cleanVer = ver.replace(/^v/, '');
-      const downloadPath = `https://${url.host}/api/download/${encodeURIComponent(pkg)}/${encodeURIComponent(patched?.filename || `${pkg}_${cleanVer}_patched.apk`)}`;
+      const downloadPath = patched ? `https://${url.host}/obtainium/${encodeURIComponent(pkg)}/artifact/${await obtainiumToken(patched)}/${encodeURIComponent(patched.filename)}` : "";
 
       const htmlResponse = `<!DOCTYPE html>
 <html lang="en">
@@ -2136,7 +2151,9 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
           filterReleaseTitlesByRegEx: `(${ciPkg}|${ciName})`,
           apkFilterRegEx: `^${ciPkg}_`,
           releaseTitleAsVersion: true,
-          versionExtractionRegEx: 'v?([0-9][0-9a-zA-Z._-]+)$',
+          versionExtractionRegEx: '(mf-[a-f0-9]{64}|[0-9][0-9a-zA-Z._-]*)$',
+          installedVersionMatch: 'off',
+          versionDetection: false,
           matchGroupToUse: '1',
           sortMethodChoice: 'date',
         }),
@@ -2194,6 +2211,10 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
         (specificFile && (a.filename === specificFile || a.package === primaryTarget))
     );
 
+    if (specificFile && appMatch?.filename !== specificFile) {
+      return json({ error: 'Requested APK no longer available' }, 404);
+    }
+
     if (!appMatch) {
       // Check if primaryTarget has package prefix
       const stripped = primaryTarget.split('_')[0];
@@ -2231,7 +2252,7 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
       if (relRes.ok) {
         const relData: any = await relRes.json();
         const asset = (relData.assets || []).find(
-          (ast: any) => ast.name === appMatch!.filename || ast.name.endsWith('.apk')
+          (ast: any) => ast.name === appMatch!.filename
         );
         if (asset && asset.id) {
           assetId = asset.id;
@@ -2251,7 +2272,7 @@ export async function handleApiRequest(request: Request, env: Env, ctx: Executio
           const releases: any[] = await listRelRes.json();
           for (const rel of releases) {
             const asset = (rel.assets || []).find(
-              (ast: any) => ast.name === appMatch!.filename || (ast.name.endsWith('.apk') && ast.name.includes(appMatch!.package))
+              (ast: any) => ast.name === appMatch!.filename
             );
             if (asset && asset.id) {
               assetId = asset.id;

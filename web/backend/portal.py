@@ -1,5 +1,6 @@
 """Portal provisioning, batch builds and public artifact routes."""
 
+import hashlib
 import json
 import logging
 import os
@@ -7,7 +8,7 @@ import re
 from functools import lru_cache
 from html import escape
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 from threading import Lock
 from time import monotonic
 from urllib.parse import quote
@@ -17,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
-from scripts.architecture import TARGETS, preferences, save_target
+from scripts.architecture import TARGETS, native_abis, preferences, save_target
 
 from . import config_manager as config
 from . import mutex
@@ -224,7 +225,8 @@ def _published_apk(package, result=None):
     root = config.PATCHED_DIR.resolve()
     apk = root / relative
     if (
-        any(part in ("", ".", "..") or "\\" in part for part in relative.split("/"))
+        len(relative.split("/")) != 3
+        or any(part in ("", ".", "..") or "\\" in part for part in relative.split("/"))
         or apk.resolve() != apk
         or not apk.is_file()
     ):
@@ -260,10 +262,32 @@ def variant_file(root, subpath):
     return None
 
 
-def _feed_files(package, primary):
+@lru_cache(maxsize=256)
+def _apk_arch(path, mtime_ns, size):
+    try:
+        with ZipFile(path) as apk:
+            if "AndroidManifest.xml" not in apk.namelist():
+                return None
+            abis = native_abis(apk)
+            if not abis or {"arm64-v8a", "armeabi-v7a"} <= abis:
+                return "universal"
+            for abi in TARGETS[1:]:
+                if abi in abis:
+                    return abi
+    except (OSError, ValueError, BadZipFile):
+        pass
+    return None
+
+
+def _feed_files(package, primary, result=None):
     root = config.PATCHED_DIR.resolve()
     folder = root / package
-    files = {primary: _artifact_arch(package, primary.split("/")[1], primary.split("/")[-1]) or "legacy"}
+    primary_arch = _artifact_arch(package, primary.split("/")[1], primary.split("/")[-1])
+    declared = (result or {}).get("arch")
+    if primary_arch not in TARGETS:
+        stat = (root / primary).stat()
+        primary_arch = _apk_arch(root / primary, stat.st_mtime_ns, stat.st_size)
+    files = {primary: primary_arch or (declared if declared in TARGETS else "legacy")}
     for release in folder.iterdir():
         if not release.is_dir() or release.resolve() != release or release.name.startswith("."):
             continue
@@ -274,7 +298,7 @@ def _feed_files(package, primary):
                 abi = _artifact_arch(package, release.name, apk.name)
                 if not abi or not apk.is_file() or apk.resolve() != apk or not apk.stat().st_size:
                     continue
-                files[f"{package}/{release.name}/{apk.name}"] = abi
+                files.setdefault(f"{package}/{release.name}/{apk.name}", abi)
     return files
 
 
@@ -285,8 +309,10 @@ def _release_key(version):
 
 
 def _feed_selection(package, arch=None, result=None):
+    if result is None:
+        result = config.get_last_patch_result(package) or {}
     primary = _published_apk(package, result)
-    files = _feed_files(package, primary)
+    files = _feed_files(package, primary, result)
     if arch and arch not in TARGETS:
         raise HTTPException(400, "Unknown architecture")
     candidates = [path for path, abi in files.items() if not arch or abi in (arch, "universal")]
@@ -340,6 +366,42 @@ def obtainium_install_id(package, result):
         return package
 
 
+# The APK contents, rather than its upstream version or naming convention,
+# identify an installable build. Cache hashes by filesystem revision.
+@lru_cache(maxsize=256)
+def _apk_sha256(path, device, inode, size, mtime_ns, ctime_ns):
+    with open(path, "rb") as apk:
+        return hashlib.file_digest(apk, "sha256").hexdigest()
+
+
+def _artifact_token(relative):
+    root = config.PATCHED_DIR.resolve()
+    parts = relative.split("/")
+    if len(parts) != 3 or any(part in ("", ".", "..") or "\\" in part for part in parts):
+        raise HTTPException(404, "Invalid APK path")
+    path = root / relative
+    if not path.is_file():
+        path = variant_file(root, relative)
+    if path is None or path.resolve() != path or not path.is_relative_to(root) or path.suffix != ".apk":
+        raise HTTPException(404, "APK not found")
+    try:
+        stat = path.stat()
+        return "mf-" + _apk_sha256(path, stat.st_dev, stat.st_ino, stat.st_size,
+                                   stat.st_mtime_ns, stat.st_ctime_ns)
+    except OSError:
+        raise HTTPException(404, "APK no longer available")
+
+
+@router.api_route("/obtainium/{package}/artifact/{token}/{version}/{name}", methods=["GET", "HEAD"])
+async def obtainium_artifact(package: str, token: str, version: str, name: str, request: Request):
+    from .main import serve_patched_files
+
+    relative = f"{package}/{version}/{name}"
+    if token != _artifact_token(relative):
+        raise HTTPException(404, "Build changed; refresh the Obtainium feed")
+    return await serve_patched_files(request, relative)
+
+
 @router.api_route("/obtainium/{package}", methods=["GET", "HEAD"])
 def obtainium_page(package: str, arch: str | None = None):
     selected, files = _feed_selection(package, arch)
@@ -351,7 +413,9 @@ def obtainium_page(package: str, arch: str | None = None):
         url = "/files/" + quote(path, safe="/")
         label = f"{escape(version)} · {files[path]}"
         if path == selected:
-            action = f'<a href="{url}" download>{escape(name)}</a>'
+            token = _artifact_token(path)
+            alias = f"/obtainium/{quote(package, safe='')}/artifact/{token}/{quote(version, safe='')}/{quote(name, safe='')}"
+            action = f'<a href="{alias}" download>{escape(name)}</a>'
             label += " · Obtainium"
         else:
             action = (f'<form method="get" action="{url}">'

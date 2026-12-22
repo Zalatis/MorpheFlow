@@ -78,7 +78,8 @@ def serialize(selection):
             settings = None
         allowed = {"apkFilterRegEx", "autoCheckForUpdates", "versionExtractionRegEx", "matchGroupToUse",
                    "includePrereleases", "fallbackToOlderReleases", "filterReleaseTitlesByRegEx",
-                   "releaseTitleAsVersion", "sortMethodChoice"}
+                   "releaseTitleAsVersion", "sortMethodChoice", "versionSource",
+                   "installedVersionMatch", "versionDetection"}
         if not isinstance(settings, dict) or settings.keys() - allowed or any(
             not isinstance(v, (str, bool)) for v in settings.values()
         ):
@@ -140,6 +141,18 @@ def package_page(slug: str):
         pkg = entry.pop("package")
         repo = "MorpheApp/MicroG-RE" if pkg == MICROG else selection["repo"]
         install_id = pkg if pkg == MICROG else obtainium_install_id(pkg, config.get_last_patch_result(pkg))
+        # Stored shares from older deployments must use the current build tracking
+        # settings too. Do not alter the independently published MicroG companion.
+        if pkg != MICROG:
+            settings = json.loads(entry["additionalSettings"])
+            settings.update(installedVersionMatch="off", versionDetection=False)
+            if not repo:
+                settings.update(versionSource="regex", versionExtractionRegEx=r"(mf-[a-f0-9]{64})(?=/|$)",
+                                matchGroupToUse="1", apkFilterRegEx=r"\.apk$")
+            else:
+                settings.update(versionExtractionRegEx=r"(mf-[a-f0-9]{64}|[0-9][0-9a-zA-Z._-]*)$",
+                                matchGroupToUse="1")
+            entry["additionalSettings"] = json.dumps(settings)
         apps.append({
             **entry, "id": install_id, "preferredApkIndex": 0,
             "url": f"https://github.com/{repo}" if repo else f"/obtainium/{pkg}?format=html",

@@ -122,7 +122,7 @@ test('Obtainium preserves four apps for direct import and creates four singular 
   assert.deepEqual(links.map(a => new URL(a.href).searchParams.get('r')), pkgs.map(ctx.getObtainiumDeepLink));
 });
 
-test('Obtainium HTML feeds extract the base version with or without patch and ABI suffixes', async () => {
+test('Obtainium HTML feeds extract the published build identity regardless of version or ABI naming', async () => {
   const {runInNewContext} = await import('node:vm');
   const js = fs.readFileSync(path.join(ROOT_DIR, 'web/frontend/js/app.js'), 'utf8');
   const ctx = {
@@ -142,11 +142,17 @@ test('Obtainium HTML feeds extract the base version with or without patch and AB
     const link = ctx.getObtainiumDeepLink(pkg);
     const config = JSON.parse(decodeURIComponent(link.slice('obtainium://app/'.length)));
     const settings = JSON.parse(config.additionalSettings);
-    const url = 'https://example.org/files/' + pkg + '/' + version + '/' + pkg + '_' + version + suffix + '.apk';
+    const token = 'mf-' + 'a'.repeat(64);
+    const url = 'https://example.org/obtainium/' + pkg + '/artifact/' + token + '/' + version + '/' + pkg + '_' + version + suffix + '.apk';
     const regex = new RegExp(settings.versionExtractionRegEx);
     assert.ok(new RegExp(settings.apkFilterRegEx).test(url));
-    assert.equal(regex.exec(url)?.[Number(settings.matchGroupToUse)], version);
-    assert.equal(regex.test(url + '.bak'), false);
+    assert.equal(regex.exec(url)?.[Number(settings.matchGroupToUse)], token);
+    assert.equal(regex.exec(token)?.[1], token);
+    assert.equal(settings.installedVersionMatch, 'off');
+    assert.equal(settings.versionDetection, false);
+    assert.equal(settings.versionSource, 'regex');
+    assert.equal(new RegExp(settings.apkFilterRegEx).test(url + '.bak'), false);
+    assert.notEqual(regex.exec(url.replace(token, 'mf-' + 'b'.repeat(64)))?.[1], token);
   }
 });
 
