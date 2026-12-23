@@ -118,6 +118,7 @@ def _build_targets(upstream, target, pkg, details, downloader, morphe, enabled,
                             shutil.copy2(cached, staged / version / cached.name)
                             break
 
+                worker.language_downloader = dl
                 worker.pending_result = None
                 worker.cache_root = downloader.org_path
                 result = upstream(

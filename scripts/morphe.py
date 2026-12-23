@@ -1498,6 +1498,9 @@ class Morphe:
             # A staged cache hit needs no write access to the original file.
             if not cached.is_file() or not filecmp.cmp(input_package, cached, shallow=False):
                 shutil.copy2(input_package, cached)
+            if hasattr(self, "language_downloader") and input_package.suffix == ".xapk":
+                from xapk_locales import recover_languages
+                recover_languages(input_package, package_name, version_name, self.language_downloader, self.cache_root)
 
         if package_name == "com.instaprime.android":
             self.harden_instaprime_binary(input_package)
