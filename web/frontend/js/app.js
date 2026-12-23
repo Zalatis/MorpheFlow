@@ -2922,6 +2922,33 @@ function filterAppsByRepo(repoSlug) {
 // A patch name alone is not unique across community repositories.
 let storePatchDraft = null;
 
+const photosCloneId = 'app.morphe.android.apps.photos';
+
+function photosCloneSuggestion(pkg, item, drawer = false) {
+  if (pkg !== 'com.google.android.apps.photos' ||
+      item?.name !== 'Install beside stock Photos (Clone)' ||
+      mfRepoKey(item.repo) !== 'https://github.com/k4z3x0r/kazexor-patches') return '';
+  return `<div class="prov-patch-desc" style="overflow-wrap:anywhere">
+    Recommended for updates to Morphe Photos · ${photosCloneId}
+    <button type="button" class="btn-micro" data-key="${escapeHtml(item.key)}"
+      onclick="event.preventDefault(); event.stopPropagation(); usePhotosClone(this.dataset.key, ${drawer})">Enable clone with this ID</button>
+  </div>`;
+}
+
+function usePhotosClone(key, drawer) {
+  if (!drawer && storePatchDraft?.saving) return;
+  const item = (drawer ? currentDrawerPatchesState : storePatchDraft?.items)?.get(key);
+  if (!item) return;
+  item.options = {...item.options, clonePackageName: photosCloneId};
+  item.enabled = true;
+  if (drawer) {
+    toggleDrawerPatch(key, true);
+    renderDrawerAvailableBundles();
+  } else {
+    updateStorePatchSelection();
+  }
+}
+
 function createStorePatchDraft(pkg) {
   const app = state.configuredApps.find(a => (a.package || a.package_name) === pkg);
   const compatible = getCompatiblePatchesForPackage(pkg).filter(b => !b.source || ['github','gitlab'].includes(b.source.toLowerCase()));
@@ -3049,6 +3076,7 @@ function renderStorePatchPicker(prefix) {
           <div class="prov-patch-content">
             <div class="prov-patch-name"><span>${escapeHtml(p.name)}</span>${p.targetVersion ? `<span class="badge">v${escapeHtml(String(p.targetVersion).replace(/^v/, ''))}</span>` : ''}</div>
             ${p.description ? `<div class="prov-patch-desc">${escapeHtml(p.description)}</div>` : ''}
+            ${photosCloneSuggestion(draft.pkg, p)}
           </div>
         </label>`).join('')}
       </div>
@@ -5030,6 +5058,7 @@ function renderDrawerAvailableBundles() {
             <div class="prov-patch-desc" style="font-size: 0.6875rem; color: var(--text-secondary); line-height: 1.3; margin-top: 0.125rem;">${escapeHtml(p.description || 'Mutates application bytecode safely.')}</div>
           </div>
         </div>
+        ${photosCloneSuggestion(currentDrawerPkg, item, true)}
         ${optionsPanelHtml}
       </div>
     `;

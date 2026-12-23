@@ -13,48 +13,6 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
-PHOTOS_SOURCE = "com.google.android.apps.photos"
-PHOTOS_INSTALL = "app.morphe.android.apps.photos"
-KAZEXOR = "k4z3x0r/kazexor-patches"
-PHOTOS_CLONE = "Install beside stock Photos (Clone)"
-
-
-def kazexor_photos(package, repos):
-    return package == PHOTOS_SOURCE and any(
-        repo.lower().rstrip("/").removesuffix(".git").removeprefix("https://github.com/") == KAZEXOR
-        for repo in repos
-    )
-
-
-def configure_photos_clone(path):
-    """Apply the KazeXor clone option before checksumming and resolving patch versions."""
-    data = json.loads(path.read_text(encoding="utf-8"))
-    block = data[-1] if isinstance(data, list) and data else data
-    if not isinstance(block, dict) or not isinstance(block.get("patches"), dict):
-        raise ValueError(f"Invalid KazeXor options in {path}")
-    patches = block["patches"]
-    before = json.dumps(patches)
-    clone = patches.setdefault(PHOTOS_CLONE, {})
-    clone["enabled"] = True
-    clone.setdefault("options", {})["clonePackageName"] = PHOTOS_INSTALL
-    for dependency in ("GmsCore / MicroG-RE support", "Photos Aurora Settings Hub"):
-        if dependency in patches:
-            patches[dependency]["enabled"] = True
-    if json.dumps(patches) != before:
-        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        logger.info("Enabled KazeXor Photos clone with package %s", PHOTOS_INSTALL)
-
-
-def photos_package_error(output):
-    from pyaxmlparser import APK
-    try:
-        actual = APK(str(output)).package
-    except Exception as exc:
-        return f"Cannot verify Google Photos package: {exc}"
-    if actual != PHOTOS_INSTALL:
-        return f"Expected {PHOTOS_INSTALL}, got {actual}. Check KazeXor patch '{PHOTOS_CLONE}'."
-
-
 def parse_version_tuple(ver_line: str) -> tuple:
     """Parses version line into a sortable tuple honoring SemVer precedence: stable > prerelease."""
     if not ver_line:
@@ -764,12 +722,6 @@ class Morphe:
 
     def options_main(self) -> tuple[dict[str, dict[str, dict[str, str]]], set[str]]:
         repo_options_locations = self.make_options()
-        for repo in self.detailed_patch_list.get(PHOTOS_SOURCE, {}).get("repos", []):
-            if kazexor_photos(PHOTOS_SOURCE, [repo]) and repo in self.repo_details:
-                owner = self.repo_details[repo]["owner"]
-                path = self.options_dir / PHOTOS_SOURCE / f"{owner}_options.json"
-                if path.is_file():
-                    configure_photos_clone(path)
         checksums = self.generate_checksum(repo_options_locations)
         self.write_options_checksum_json(checksums)
         self.enabled_patches_per_app, all_enabled_repos = self.filter_repos()
@@ -1567,7 +1519,6 @@ class Morphe:
 
         cmd += ["--out", str(output_dest), str(input_package)]
 
-        require_clone = kazexor_photos(package_name, self.detailed_patch_list.get(package_name, {}).get("repos", repos))
         max_patch_retries = 5
         attempt_retry = 0
 
@@ -1581,13 +1532,6 @@ class Morphe:
                 subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=True, timeout=900)
 
                 if output_dest.is_file():
-                    if require_clone:
-                        error = photos_package_error(output_dest)
-                        if error:
-                            output_dest.unlink(missing_ok=True)
-                            result_dest.unlink(missing_ok=True)
-                            logger.error(error)
-                            return False, dest, error
                     logger.info(f" └── [✓] Successfully patched {package_name} v{version_name}")
                     metadata = PatchResult(package_name, version_name, repos, strat, attempt, options_to_use,
                                            output_dest, result_dest, patch_id)
@@ -1615,8 +1559,6 @@ class Morphe:
 
                 # Auto-recovery: If a specific patch caused the failure, disable it and retry compilation
                 failed_patch = self._extract_failed_patch_name(combined_logs)
-                if require_clone and failed_patch == PHOTOS_CLONE:
-                    return False, dest, f"Required Photos clone failed: {error_msg}"
                 if failed_patch and attempt_retry < max_patch_retries - 1:
                     if self._disable_patch_in_options(options_to_use, failed_patch):
                         output_dest.unlink(missing_ok=True)

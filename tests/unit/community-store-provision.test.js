@@ -116,3 +116,26 @@ test('Overview previews only connected selections and distinguishes None from mi
   app.options.Example.patches.Selected.enabled = false;
   assert.equal(ctx.configuredPatchPreview(app).length, 0);
 });
+
+test('KazeXor Photos clone ID is suggested only and applied on explicit request', () => {
+  const picker = createPicker();
+  const photos = 'com.google.android.apps.photos';
+  const repo = 'https://github.com/k4z3x0r/kazexor-patches';
+  const name = 'Install beside stock Photos (Clone)';
+  const saved = {clonePackageName:'custom.photos', other:true};
+  const item = {key:'clone', name, repo, enabled:false, options:saved};
+  picker.ctx.escapeHtml = String;
+  picker.eval('storePatchDraft.items').set(item.key, item);
+  assert.equal(picker.ctx.photosCloneSuggestion(pkg, item), '');
+  assert.equal(picker.ctx.photosCloneSuggestion(photos, {...item, repo:community}), '');
+  assert.match(picker.ctx.photosCloneSuggestion(photos, item), /app\.morphe\.android\.apps\.photos/);
+  assert.equal(item.enabled, false);
+  assert.equal(item.options.clonePackageName, 'custom.photos');
+  picker.ctx.usePhotosClone(item.key, false);
+  assert.equal(item.enabled, true);
+  assert.equal(item.options.clonePackageName, 'app.morphe.android.apps.photos');
+  assert.equal(item.options.other, true);
+  assert.equal(saved.clonePackageName, 'custom.photos');
+  picker.ctx.selectStorePatches(false);
+  assert.equal(item.enabled, false);
+});
