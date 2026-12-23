@@ -202,13 +202,23 @@ test('Obtainium exports the installed ID while keeping the original package for 
   const id = 'app.morphe.android.apps.youtube.music';
   const ctx = {
     window:{location:{origin:'https://example.org'}}, morpheCatalogData:null,
-    state:{configuredApps:[{package:pkg, obtainium_id:id, name:'YouTube Music'}]}
+    state:{config:{supports_patch_files:true},configuredApps:[{package:pkg, obtainium_id:id, name:'YouTube Music'}]}
   };
   runInNewContext(js.slice(js.indexOf('const MICROG_RE ='), js.indexOf('function updateObtainiumExportJson(')),ctx);
   const direct = new URL(ctx.getObtainiumRedirectUrl(pkg)).searchParams.get('r');
   const app = JSON.parse(decodeURIComponent(direct.slice('obtainium://app/'.length)));
   assert.equal(app.id,id);
   assert.equal(app.url,'https://example.org/obtainium/' + pkg + '?format=html');
+  const step = JSON.parse(app.additionalSettings).intermediateLink[0];
+  assert.equal(step.autoLinkFilterByArch,true);
+  assert.equal(step.skipSort,true);
+  const pattern = new RegExp(step.customLinkFilterRegex);
+  assert.ok(pattern.test(app.url + '&arch=armeabi-v7a'));
+  assert.ok(pattern.test(app.url + '&arch=arm64-v8a'));
+  assert.ok(pattern.test(app.url + '&arch=universal'));
+  assert.ok(!pattern.test('https://example.org/files/app.apk'));
+  ctx.state.config.supports_patch_files = false;
+  assert.equal(JSON.parse(ctx.buildObtainiumAppPayload(pkg).additionalSettings).intermediateLink,undefined);
   const github = ctx.buildObtainiumAppPayload(pkg,'github');
   assert.equal(github.id,id);
   assert.ok(new RegExp(JSON.parse(github.additionalSettings).apkFilterRegEx).test(pkg + '_9.35.54_patched.apk'));

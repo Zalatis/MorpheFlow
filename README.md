@@ -375,6 +375,15 @@ imports remain supported, but re-import to display calendar versions. GitHub
 release and Cloudflare Worker feeds still support fingerprint versions.
 MicroG-RE continues using its upstream version.
 
+Self-hosted imports (including shared packages) choose the device's ARM ABI via
+Obtainium's intermediate-link architecture filter. Each ABI page publishes one
+APK link, so its calendar version always describes the actual download. The
+automatic page groups variants by upstream version; use an explicit
+`?format=html&arch=armeabi-v7a` or `&arch=arm64-v8a` feed to pin a variant.
+Re-import older configurations to enable automatic architecture selection.
+If a requested ABI has no compatible build, the feed returns 404 rather than
+offering an incompatible APK.
+
 For existing Obtainium entries, import the updated configuration from MorpheFlow
 and install/update once through Obtainium to establish the correct tracked build.
 Android version matching is disabled for patched builds because Android cannot

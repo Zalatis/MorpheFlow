@@ -80,9 +80,16 @@ def serialize(selection):
                    "includePrereleases", "fallbackToOlderReleases", "filterReleaseTitlesByRegEx",
                    "releaseTitleAsVersion", "sortMethodChoice", "versionSource",
                    "installedVersionMatch", "versionDetection"}
-        if not isinstance(settings, dict) or settings.keys() - allowed or any(
-            not isinstance(v, (str, bool)) for v in settings.values()
-        ):
+        from .portal import obtainium_settings
+        if not isinstance(settings, dict):
+            raise HTTPException(400, "Unsupported Obtainium settings.")
+        if "intermediateLink" in settings:
+            # Only accept the server's own ABI selector, not arbitrary nested
+            # navigation rules in publicly shared app configurations.
+            if (selection.mode != "edge" or
+                    settings.pop("intermediateLink") != obtainium_settings(True)["intermediateLink"]):
+                raise HTTPException(400, "Unsupported architecture selector.")
+        if settings.keys() - allowed or any(not isinstance(v, (str, bool)) for v in settings.values()):
             raise HTTPException(400, "Unsupported Obtainium settings.")
         apps.append({"package": app.package, "name": app.name, "additionalSettings": json.dumps(settings)})
     return json.dumps({"mode": selection.mode, "repo": selection.repo if selection.mode == "github" else "", "apps": apps})
@@ -126,7 +133,7 @@ def delete_share(slug: str):
 
 @router.api_route("/packages/{slug}", methods=["GET", "HEAD"], response_class=HTMLResponse)
 def package_page(slug: str):
-    from .portal import obtainium_install_id
+    from .portal import obtainium_install_id, obtainium_settings
 
     if not SLUG.fullmatch(slug):
         raise HTTPException(404, "Package not found.")
@@ -147,8 +154,7 @@ def package_page(slug: str):
             settings = json.loads(entry["additionalSettings"])
             settings.update(installedVersionMatch="off", versionDetection=False)
             if not repo:
-                settings.update(versionSource="regex", versionExtractionRegEx=r"(v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*|mf-[a-f0-9]{64}(?!/v[0-9]{4}\.))(?=/|$)",
-                                matchGroupToUse="1", apkFilterRegEx=r"\.apk$")
+                settings.update(obtainium_settings(auto_arch=True))
             else:
                 settings.update(versionExtractionRegEx=r"(mf-[a-f0-9]{64}|[0-9][0-9a-zA-Z._-]*)$",
                                 matchGroupToUse="1")

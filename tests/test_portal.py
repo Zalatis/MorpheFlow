@@ -170,7 +170,7 @@ class PortalTests(unittest.TestCase):
         ):
             from bs4 import BeautifulSoup
             doc = BeautifulSoup(self.client.get("/obtainium/" + self.pkg + "?format=html").text, "html.parser")
-            self.assertEqual(self.client.get(doc.select_one("a[href]")["href"]).content, b"fixture")
+            self.assertEqual(self.client.get(doc.select_one("a[download][href]")["href"]).content, b"fixture")
             self.assertEqual(self.client.get("/api/download/" + self.pkg).content, b"fixture")
             get.return_value = {"download_url": f"/files/{self.pkg}/../secret.apk"}
             self.assertEqual(self.client.get("/api/download/" + self.pkg).status_code, 404)
@@ -226,7 +226,7 @@ class PortalTests(unittest.TestCase):
                 page = self.client.get(url + "&arch=" + arch)
                 self.assertEqual(page.status_code, 200)
                 doc = BeautifulSoup(page.text, "html.parser")
-                links = doc.select("a[href]")
+                links = doc.select("a[download][href]")
                 self.assertEqual(len(links), 1)
                 from urllib.parse import urlsplit
                 self.assertEqual(urlsplit(links[0]["href"]).path, expected)
@@ -240,6 +240,75 @@ class PortalTests(unittest.TestCase):
             self.assertEqual(self.client.get(arm64).content, b"arm64-v8a")
             self.assertEqual(self.client.get(url + "&arch=unknown").status_code, 400)
             self.assertEqual(self.client.get(f"/files/{self.pkg}/2026.19/unrelated.apk").status_code, 404)
+
+    def test_obtainium_automatic_abi_groups_and_updates_each_variant(self):
+        import json
+        import os
+        import re
+        from bs4 import BeautifulSoup
+        from datetime import datetime, timezone
+        from urllib.parse import urlsplit
+
+        pkg = self.pkg
+        day = datetime(2026, 12, 22, 12, tzinfo=timezone.utc).timestamp()
+        folder = self.config.PATCHED_DIR / pkg / "2026.19"
+        variants = folder / "variants"
+        variants.mkdir(parents=True)
+        def publish(parent, suffix, content, timestamp):
+            path = parent / f"{pkg}_2026.19_{suffix}.apk"
+            path.write_bytes(content)
+            os.utime(path, (timestamp, timestamp))
+            return path
+        arm64 = publish(folder, "v2_patched_arm64-v8a", b"arm64", day)
+        arm32 = publish(variants, "v9_patched_armeabi-v7a", b"arm32 old", day)
+        result = {"download_url": f"/files/{pkg}/2026.19/{arm64.name}"}
+        url = f"/obtainium/{pkg}?format=html"
+
+        with (patch.object(self.config, "get_last_patch_result", return_value=result),
+              patch("web.backend.main.PROJECT_ROOT", self.root)):
+            def document(feed):
+                response = self.client.get(feed)
+                self.assertEqual(response.status_code, 200)
+                return BeautifulSoup(response.content, "html.parser")
+            auto = document(url)
+            self.assertEqual(len(auto.select("li.release")), 1)
+            labels = [tag.get_text() for tag in auto.select(".variants li strong")]
+            self.assertEqual(labels, ["arm64-v8a · v2026.12.22.1 · Latest",
+                                      "armeabi-v7a · v2026.12.22.2 · Latest"])
+            app, _ = json.JSONDecoder().raw_decode(auto.script.string.split("const app=")[1])
+            step = json.loads(app["additionalSettings"])["intermediateLink"][0]
+            self.assertTrue(step["autoLinkFilterByArch"])
+            self.assertTrue(step["skipSort"])
+            candidates = [a["href"] for a in auto.select("a[href]")
+                          if re.search(step["customLinkFilterRegex"], a["href"])]
+            self.assertEqual(len(candidates), 2)
+            feeds = {abi: next(link for link in candidates if link.endswith("arch=" + abi))
+                     for abi in ("arm64-v8a", "armeabi-v7a")}
+            def apk_link(abi):
+                doc = document(feeds[abi])
+                anchors = doc.select("a[download]")
+                self.assertEqual(len(anchors), 1)
+                app, _ = json.JSONDecoder().raw_decode(doc.script.string.split("const app=")[1])
+                self.assertNotIn("intermediateLink", json.loads(app["additionalSettings"]))
+                return anchors[0]["href"]
+            old64, old32 = apk_link("arm64-v8a"), apk_link("armeabi-v7a")
+            self.assertEqual(self.client.get(old64).content, b"arm64")
+            self.assertEqual(self.client.get(old32).content, b"arm32 old")
+            self.assertIn("/v2026.12.22.2/", old32)
+            # An independently rebuilt 32-bit variant with different naming
+            # must advance its calendar version without changing the 64-bit feed.
+            new32 = publish(variants, "v1_patched_armeabi-v7a", b"arm32 new", day + 60)
+            updated32 = apk_link("armeabi-v7a")
+            self.assertEqual(urlsplit(updated32).path, f"/files/{pkg}/2026.19/{new32.name}")
+            self.assertIn("/v2026.12.22.3/", updated32)
+            self.assertEqual(self.client.get(updated32).content, b"arm32 new")
+            self.assertEqual(apk_link("arm64-v8a"), old64)
+            # A newer universal build of the same upstream version is a
+            # compatible update for both architectures.
+            universal = publish(folder, "v3_patched_universal", b"universal", day + 120)
+            result["download_url"] = f"/files/{pkg}/2026.19/{universal.name}"
+            self.assertEqual(self.client.get(apk_link("armeabi-v7a")).content, b"universal")
+            self.assertEqual(self.client.get(apk_link("arm64-v8a")).content, b"universal")
 
     def test_obtainium_prefers_published_build_over_higher_archived_version(self):
         from bs4 import BeautifulSoup
@@ -256,7 +325,7 @@ class PortalTests(unittest.TestCase):
             for arch in ("", "universal", "arm64-v8a"):
                 response = self.client.get(f"/obtainium/{pkg}?format=html&arch={arch}")
                 doc = BeautifulSoup(response.text, "html.parser")
-                links = doc.select("a[href]")
+                links = doc.select("a[download][href]")
                 self.assertEqual(len(links), 1)
                 from urllib.parse import urlsplit
                 self.assertEqual(urlsplit(links[0]["href"]).path, urls[0])
@@ -285,7 +354,7 @@ class PortalTests(unittest.TestCase):
         def link(arch=""):
             page = self.client.get(f"/obtainium/{self.pkg}?format=html&arch={arch}")
             self.assertEqual(page.status_code, 200)
-            links = BeautifulSoup(page.content, "html.parser").select("a[href]")
+            links = BeautifulSoup(page.content, "html.parser").select("a[download][href]")
             self.assertEqual(len(links), 1)
             return links[0]["href"]
 
@@ -366,7 +435,11 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(entries[1]["url"], "https://github.com/MorpheApp/MicroG-RE")
         self.assertEqual(json.loads(entries[0]["additionalSettings"])["installedVersionMatch"], "off")
         self.assertFalse(json.loads(entries[0]["additionalSettings"])["versionDetection"])
+        self.assertEqual(json.loads(entries[0]["additionalSettings"])["intermediateLink"],
+                         self.portal.obtainium_settings(True)["intermediateLink"])
         self.assertEqual(json.loads(entries[1]["additionalSettings"]), {})
+        app["additionalSettings"] = json.dumps(self.portal.obtainium_settings(True))
+        self.assertEqual(self.client.put(api + "/" + name, json=payload).status_code, 200)
         self.assertEqual(self.client.post(api, json={**payload, "slug": "taken"}).status_code, 201)
         self.assertEqual(self.client.put(api + "/" + name, json={**payload, "slug": "taken"}).status_code, 409)
         update = {**payload, "slug": "new", "apps": [microg]}

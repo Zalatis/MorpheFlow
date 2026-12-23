@@ -329,7 +329,17 @@ def _feed_selection(package, arch=None, result=None):
     def priority(path):
         version = path.split("/")[1]
         abi = files[path]
-        return (version == published_version, path == primary, _release_key(version),
+        root = config.PATCHED_DIR.resolve()
+        artifact = root / path
+        if not artifact.is_file():
+            artifact = variant_file(root, path) or artifact
+        try:
+            modified = artifact.stat().st_mtime_ns
+        except OSError:
+            modified = 0
+        return (version == published_version, _release_key(version),
+                not arch and path == primary, modified,
+                bool(arch and abi == arch), path == primary,
                 abi == "universal", abi == "arm64-v8a", path)
 
     ordered = {path: files[path] for path in sorted(files, key=priority, reverse=True)}
@@ -352,11 +362,11 @@ def _manifest_package(path, mtime_ns, size):
     return package
 
 
-def obtainium_install_id(package, result):
+def obtainium_install_id(package, result, arch=None):
     if not result or not result.get("download_url"):
         return package
     try:
-        selected, _ = _feed_selection(package, result=result)
+        selected, _ = _feed_selection(package, arch=arch, result=result)
         root = config.PATCHED_DIR.resolve()
         path = root / selected
         if not path.exists():
@@ -446,52 +456,112 @@ async def obtainium_artifact(package: str, token: str, version: str, name: str, 
     return await serve_patched_files(request, relative)
 
 
+OBTAINIUM_VERSION_REGEX = r"(v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*|mf-[a-f0-9]{64}(?!/v[0-9]{4}\.))(?=/|$)"
+OBTAINIUM_ARCH_LINK_REGEX = r"/obtainium/[^/?#]+\?format=html&arch=(?:arm64-v8a|armeabi-v7a|universal)$"
+
+
+def obtainium_settings(auto_arch=False):
+    settings = {
+        "versionSource": "regex", "versionExtractionRegEx": OBTAINIUM_VERSION_REGEX,
+        "matchGroupToUse": "1", "apkFilterRegEx": r"\.apk$",
+        "installedVersionMatch": "off", "versionDetection": False, "autoCheckForUpdates": True,
+    }
+    if auto_arch:
+        # HTML otherwise extracts the version of the last APK *before* applying
+        # device filters. Resolve the device-specific page first, which has
+        # exactly one APK anchor, so the version always belongs to that file.
+        settings["intermediateLink"] = [{
+            "customLinkFilterRegex": OBTAINIUM_ARCH_LINK_REGEX,
+            "autoLinkFilterByArch": True, "skipSort": True,
+        }]
+    return settings
+
+
 @router.api_route("/obtainium/{package}", methods=["GET", "HEAD"])
 def obtainium_page(package: str, arch: str | None = None):
-    selected, files = _feed_selection(package, arch)
-    rows = []
-    # Obtainium reads anchors, sorts them and takes one URL. Keep manual
-    # downloads as ordinary GET forms so they cannot override the feed.
+    result = config.get_last_patch_result(package) or {}
+    selected, files = _feed_selection(package, arch, result)
+    base_url = f"/obtainium/{quote(package, safe='')}?format=html"
+    # Determine the latest compatible artifact independently of which feed is
+    # currently selected. A newer universal build can replace older variants.
+    latest = {selected}
+    compatible = {}
+    for abi in TARGETS:
+        try:
+            candidate, _ = _feed_selection(package, abi, result)
+            compatible[abi] = candidate
+            latest.add(candidate)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+    groups = {}
+    # Only the selected APK is an anchor. Previous clients continue to track
+    # the default feed; new clients follow an ABI page via intermediateLink.
     for path in files:
         _, version, name = path.split("/")
         url = "/files/" + quote(path, safe="/")
-        label = f"{escape(version)} · {files[path]}"
-        if path == selected:
+        try:
             token, mtime_ns = _artifact_identity(path)
             build_version = obtainium_build_version(package, token, mtime_ns)
-            # Keep the existing public /files/<package>/<version>/<name>.apk
-            # path: reverse proxies may allow exactly that path and reject new
-            # endpoints. The query ends in the original APK name so existing
-            # Obtainium URL filters and build-token regexes still match.
-            alias = f"{url}?build={token}/{build_version}/{quote(name, safe='')}"
+        except HTTPException:
+            if path == selected:
+                raise
+            continue  # An archived artifact may disappear during cleanup.
+        label = f"{escape(files[path])} · {build_version}"
+        if path in latest:
+            label += " · Latest"
+        alias = f"{url}?build={token}/{build_version}/{quote(name, safe='')}"
+        if path == selected:
             action = f'<a href="{alias}" download>{escape(name)}</a>'
-            label += f" · Obtainium {build_version}"
         else:
             action = (f'<form method="get" action="{url}">'
                       f'<button type="submit">{escape(name)}</button></form>')
-        rows.append(f"<li><strong>{label}</strong>{action}</li>")
+        groups.setdefault(version, []).append(f"<li><strong>{label}</strong>{action}</li>")
 
+    rows = "".join(f'<li class="release"><h2>{escape(version)}</h2><ul class="variants">{"".join(items)}</ul></li>'
+                   for version, items in groups.items())
     filters = "".join(
         f'<option value="{abi}"{" selected" if arch == abi else ""}>{abi}</option>'
-        for abi in TARGETS if abi in files.values()
+        for abi in TARGETS if abi in compatible
     )
+    # Always advertise both device ABIs, even if a build is missing: a device
+    # must not silently fall back to an incompatible ARM APK. Universal is
+    # last for unsupported ABIs when it exists. These are NOT APK links.
+    arch_links = "".join(
+        f'<a href="{escape(base_url + "&arch=" + abi, quote=True)}"'
+        f'{" hidden" if abi not in compatible else ""}>{abi}</a>'
+        for abi in ("armeabi-v7a", "arm64-v8a", "universal") if abi != "universal" or abi in compatible
+    )
+    import_payload = {
+        "id": obtainium_install_id(package, result, arch), "name": package,
+        "author": "MorpheFlow", "preferredApkIndex": 0,
+        "additionalSettings": json.dumps(obtainium_settings(auto_arch=not arch)),
+    }
+    payload_json = json.dumps(import_payload).replace("<", "\\u003c")
+    feed_url = json.dumps(base_url + ("&arch=" + arch if arch else "")).replace("<", "\\u003c")
     return HTMLResponse(
         '<!doctype html><html lang="en"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<style>body{color-scheme:dark;background:#101318;color:#eee;font:16px system-ui;'
         'max-width:48rem;margin:2rem auto;padding:0 1rem;overflow-wrap:anywhere}'
-        'h1{font-size:1.35rem}ul{list-style:none;padding:0}li{padding:1rem;background:#1a2028;'
-        'margin:.6rem 0;border-radius:.75rem}a,button{display:block;color:#9cc4ff;'
-        'background:none;border:none;padding:.6rem 0;font:inherit;overflow-wrap:anywhere;'
-        'text-decoration:underline;text-align:left;cursor:pointer}select{font:inherit;padding:.5rem}'
+        'h1{font-size:1.35rem}h2{font-size:1.1rem;margin:0 0 .4rem}'
+        'ul{list-style:none;padding:0}li.release{padding:1rem;background:#1a2028;'
+        'margin:.6rem 0;border-radius:.75rem}.variants li+li{border-top:1px solid #39424b;padding-top:.8rem;margin-top:.8rem}'
+        'a,button{display:block;color:#9cc4ff;background:none;border:none;padding:.6rem 0;'
+        'font:inherit;overflow-wrap:anywhere;text-decoration:underline;text-align:left;cursor:pointer}'
+        'a[hidden]{display:none}nav{display:flex;flex-wrap:wrap;gap:1rem}select{font:inherit;padding:.5rem}'
         'form button[type=submit]{max-width:100%}</style>'
         f"<title>{package} · MorpheFlow</title><body><h1>{package}</h1>"
         '<form method="get"><input type="hidden" name="format" value="html">'
         '<label>Architecture <select name="arch"><option value="">Automatic</option>'
         f'{filters}</select></label> <button type="submit">Update feed</button></form>'
-        '<p>Copy this page URL into Obtainium to follow the selected architecture. '
-        'Other downloads are listed for manual installation.</p>'
-        f'<ul>{"".join(rows)}</ul></body></html>',
+        f'<nav hidden aria-hidden="true">{arch_links}</nav>'
+        '<button type="button" id="track-feed">Track updates</button>'
+        '<p>Automatic selects the device architecture when imported. Select an architecture to pin its updates.</p>'
+        f'<ul>{rows}</ul>'
+        f'<script>const app={payload_json};app.url=new URL({feed_url},location.origin).href;'
+        'document.getElementById("track-feed").onclick=()=>location.href="obtainium://app/"+encodeURIComponent(JSON.stringify(app));'
+        '</script></body></html>',
         headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"},
     )
 

@@ -5392,7 +5392,13 @@ function buildObtainiumAppPayload(pkg, mode = obtainiumSourceMode) {
       apkFilterRegEx: '\\.apk$',
       installedVersionMatch: 'off',
       versionDetection: false,
-      autoCheckForUpdates: true
+      autoCheckForUpdates: true,
+      // Choose the device ABI before HTML version extraction. Only the NAS
+      // serves architecture sub-feeds; Cloudflare uses the legacy single link.
+      ...(state.config?.supports_patch_files ? { intermediateLink: [{
+        customLinkFilterRegex: '/obtainium/[^/?#]+\\?format=html&arch=(?:arm64-v8a|armeabi-v7a|universal)$',
+        autoLinkFilterByArch: true, skipSort: true
+      }] } : {})
     });
 
     return {
