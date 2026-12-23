@@ -36,6 +36,48 @@ class PipelineTests(unittest.TestCase):
         self.root = Path(folder.name)
         self.pkg = "org.example.app"
 
+    def test_kazexor_photos_options_before_patch_selection(self):
+        pkg = "com.google.android.apps.photos"
+        repo = "https://github.com/k4z3x0r/kazexor-patches"
+        clone = "Install beside stock Photos (Clone)"
+        gms = "GmsCore / MicroG-RE support"
+        m = Morphe.__new__(Morphe)
+        m.options_dir = self.root
+        m.options_checksum_json = self.root / "checksum.json"
+        m.repo_details = {repo: {"owner": "k4z3x0r"}}
+        m.detailed_patch_list = {app: {"repos": [repo]} for app in (pkg, self.pkg)}
+        files = []
+        for app in m.detailed_patch_list:
+            path = self.root / app / "k4z3x0r_options.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps([{"patches": {
+                clone: {"enabled": False, "options": {"clonePackageName": "old.id"}},
+                gms: {"enabled": False, "options": {"microgVariant": "morphe_gms"}},
+                "Optional": {"enabled": False},
+            }}]))
+            files.append(path)
+        m.make_options = MagicMock(return_value=files)
+        enabled, _ = m.options_main()
+        self.assertEqual(set(enabled[pkg]), {clone, gms})
+        self.assertNotIn(self.pkg, enabled)
+        patches = json.loads(files[0].read_text())[0]["patches"]
+        self.assertEqual(patches[clone]["options"]["clonePackageName"], "app.morphe.android.apps.photos")
+        self.assertEqual(patches[gms]["options"]["microgVariant"], "morphe_gms")
+        self.assertEqual(json.loads(m.options_checksum_json.read_text()), m.generate_checksum(files))
+
+    def test_photos_manifest_guard(self):
+        from morphe import kazexor_photos, photos_package_error
+        pkg = "com.google.android.apps.photos"
+        self.assertFalse(kazexor_photos(pkg, ["https://github.com/k4z3x0r/other"]))
+        self.assertTrue(kazexor_photos(pkg, ["https://github.com/K4Z3X0R/kazexor-patches.git"]))
+        with patch("pyaxmlparser.APK") as read:
+            read.return_value.package = pkg
+            self.assertIn(pkg, photos_package_error("output.apk"))
+            read.return_value.package = "app.morphe.android.apps.photos"
+            self.assertIsNone(photos_package_error("output.apk"))
+            read.side_effect = ValueError("invalid manifest")
+            self.assertIn("Cannot verify", photos_package_error("output.apk"))
+
     def test_update_verifies_digest_and_keeps_last_good_release(self):
         meta = MagicMock()
         jar = MagicMock()
