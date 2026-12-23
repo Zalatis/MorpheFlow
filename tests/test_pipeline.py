@@ -94,6 +94,103 @@ class PipelineTests(unittest.TestCase):
             probe.assert_called_once()
             self.assertEqual(plan[self.pkg]["target_versions"], [("22.1", True)])
 
+    def test_patch_bundle_update_rebuilds_only_affected_apps_and_retries_until_success(self):
+        m = Morphe.__new__(Morphe)
+        m.project_root = self.root
+        m.state_dir = self.root / "state"
+        m.state_dir.mkdir()
+        m.arch = "universal"
+        other = "org.other.app"
+        shared = "org.shared.app"
+        m.detailed_patch_list = {pkg: {} for pkg in (self.pkg, other, shared)}
+        m.repo_details = {}
+        for repo in ("a", "b"):
+            folder = self.root / "tools/morphe-data/patches" / f"{repo}-patches"
+            folder.mkdir(parents=True)
+            bundle = folder / "v1__bundle.mpp"
+            bundle.write_bytes(repo.encode())
+            m.repo_details[repo] = {"owner": repo, "repo_name": "patches"}
+        enabled = {
+            self.pkg: {"one": {"a": ("Patch A", (1, 0), "1.0")},
+                       "two": {"b": ("Patch B", (1, 0), "1.0")}},
+            other: {"two": {"b": ("Patch B", (1, 0), "1.0")}},
+            shared: {"one": {"a": ("Patch A", (1, 0), "1.0")}},
+        }
+        m.patch_inputs_by_app = m.get_patch_inputs(enabled)
+        patched = self.root / "patched"
+        paths = {}
+        for pkg in enabled:
+            folder = patched / pkg / "1.0"
+            folder.mkdir(parents=True)
+            output = folder / "old.apk"
+            output.write_bytes(b"old")
+            report = folder / "result.json"
+            report.write_text("{}")
+            paths[pkg] = (output, report)
+            m.write_patched_json(pkg, "1.0", set(m.patch_inputs_by_app[pkg]), 1, 0,
+                                 folder / "options.json", output, report, "v1")
+        registry_path = m.state_dir / "patched.json"
+        def plan():
+            return main.check_patched_version({p: ["1.0"] for p in enabled},
+                patched, "universal", None, False, patch_inputs=m.patch_inputs_by_app,
+                patched_registry=json.loads(registry_path.read_text()))
+        self.assertEqual(plan(), {})
+        # Non-primary repository changes should also invalidate a multi-repo app.
+        repo = m.get_cached_repo_path("b", "patches", "b")
+        repo.write_bytes(b"b updated")
+        m.patch_inputs_by_app = m.get_patch_inputs(enabled)
+        pending = plan()
+        self.assertEqual(set(pending), {self.pkg, other})
+        self.assertTrue(pending[self.pkg]["rebuild"])
+        self.assertEqual(pending[self.pkg]["target_versions"], [("1.0", False)])
+        self.assertEqual(plan(), pending)  # Failed/interrupted builds cannot advance the baseline.
+        output, report = paths[self.pkg]
+        replacement = output.with_name("new.apk")
+        replacement.write_bytes(b"rebuilt")
+        m.write_patched_json(self.pkg, "1.0", {"a", "b"}, 1, 0,
+                             output.with_name("options.json"), replacement, report, "v1")
+        self.assertEqual(set(plan()), {other})
+        m.update_pending_variant_rebuilds(self.pkg, "1.0", {"armeabi-v7a"})
+        self.assertEqual(set(plan()), {self.pkg, other})
+        m.update_pending_variant_rebuilds(self.pkg, "1.0", set())
+        self.assertEqual(set(plan()), {other})
+        # The previous registry entry may predate the fingerprint feature.
+        registry = json.loads(registry_path.read_text())
+        registry[shared]["1.0"].pop("patch_inputs")
+        registry_path.write_text(json.dumps(registry))
+        self.assertEqual(set(plan()), {other, shared})
+        self.assertTrue(paths[other][0].is_file())
+
+    def test_failed_patch_bundle_download_keeps_old_bundle_and_retries_release(self):
+        m = Morphe.__new__(Morphe)
+        m.project_root = self.root
+        m.repo_versions_json = self.root / "repo_versions.json"
+        m.repo_versions_json.write_text(json.dumps({"repo": ["1"]}))
+        m.detailed_patch_list = {self.pkg: {"repos": ["repo"]}}
+        folder = self.root / "tools/morphe-data/patches/owner-patches"
+        folder.mkdir(parents=True)
+        old = folder / "v1__bundle.mpp"
+        old.write_bytes(b"old")
+        m.repo_details = {"repo": {"owner": "owner", "repo_name": "patches", "repo_type": "github",
+                                  "api_url": "https://api.github.com/example", "headers": {},
+                                  "tag_name": "v2", "release_payload": {"tag_name": "v2", "assets": [
+                                      {"name": "bundle.mpp", "browser_download_url": "https://github.com/example/download"}
+                                  ]}}}
+        with patch.object(m, "find_repo_version", return_value={"repo": ["2"]}), \
+                patch("morphe.requests.get", side_effect=__import__("requests").ConnectionError):
+            m.scan_updates()
+        self.assertEqual(old.read_bytes(), b"old")
+        self.assertEqual(json.loads(m.repo_versions_json.read_text()), {"repo": ["1"]})
+        self.assertEqual(m.check_repo_update({"repo": ["2"]}), {"repo": {self.pkg}})
+        download = MagicMock()
+        download.__enter__.return_value.iter_content.return_value = [b"new"]
+        with patch.object(m, "find_repo_version", return_value={"repo": ["2"]}), \
+                patch("morphe.requests.get", return_value=download):
+            m.scan_updates()
+        self.assertEqual(json.loads(m.repo_versions_json.read_text()), {"repo": ["2"]})
+        self.assertFalse(old.exists())
+        self.assertEqual((folder / "v2__bundle.mpp").read_bytes(), b"new")
+
     def test_community_cli_follows_bundle_manifest(self):
         m = Morphe.__new__(Morphe)
         m.project_root = self.root

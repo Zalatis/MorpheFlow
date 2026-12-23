@@ -69,8 +69,10 @@ def main(project_root: Path, conf: dict) -> None:
                 "target_versions": [], "arch": targets.get(pkg, architecture),
                 "scanned_repos": failed, "applied_repos": [], "attempts": [],
             }
+        patched_registry = load_patched_json(morphe.state_dir / "patched.json") or {}
         download_list = check_patched_version(package_version_req, patched_dir, architecture, sources, force, targets,
-                                              listing_failed=bool(patch_failures))
+                                              listing_failed=bool(patch_failures),
+                                              patch_inputs=morphe.patch_inputs_by_app, patched_registry=patched_registry)
 
         download_list = {k: v for k, v in download_list.items() if k in detailed_app_list}
 
@@ -78,7 +80,8 @@ def main(project_root: Path, conf: dict) -> None:
             scanned_repos = detailed_app_list.get(package_name, {}).get('repos', [])
             try:
                 res, dest, attempt_details, applied_repos, run, winning_attempt = build_variants(
-                    patch_piepline, targets, package_name, details, downlader, morphe, enabled_patches, patched_dir, striplibs, force
+                    patch_piepline, targets, package_name, details, downlader, morphe, enabled_patches, patched_dir, striplibs,
+                    force or details.get("rebuild", False)
                 )
                 return package_name, res, dest, attempt_details, applied_repos, run, winning_attempt, scanned_repos
             except Exception as e:
@@ -246,7 +249,8 @@ def parse_yaml(conf: dict) -> tuple:
 
     return architecture, striplibs, detailed_app_list, repo_details, low_spec_mode, max_original_packages, max_patched_packages
 
-def check_patched_version(package_req: dict, patched: Path, arch: str, sources: Path, force: bool, targets=None, *, listing_failed=False):
+def check_patched_version(package_req: dict, patched: Path, arch: str, sources: Path, force: bool, targets=None, *,
+                          listing_failed=False, patch_inputs=None, patched_registry=None):
     logger.debug(f"\npackage_req:\n{package_req}\n")
     needs_patching = {}
 
@@ -255,6 +259,21 @@ def check_patched_version(package_req: dict, patched: Path, arch: str, sources: 
         first_it = True
 
         target_versions_set = set()
+        rebuild = False
+        current_inputs = (patch_inputs or {}).get(package_name)
+        registry = (patched_registry or {}).get(package_name) or {}
+
+        def has_current_inputs(version, existing):
+            # Legacy records cannot prove which versions of all bundles were
+            # used, so migrate them with a one-time rebuild. Never consider an
+            # unrelated or orphaned APK to be the successful recorded build.
+            if current_inputs is None:
+                return True
+            entry = registry.get(version) or {}
+            filename = entry.get("filename") or Path(entry.get("location") or "").name
+            return (entry.get("patch_inputs") == current_inputs
+                    and not entry.get("pending_abis")
+                    and any(apk.name == filename for apk in existing))
 
         # Check for staged custom base APK in apps/original/<package_name>/
         orig_pkg_dir = patched.parent / "original" / package_name
@@ -267,8 +286,10 @@ def check_patched_version(package_req: dict, patched: Path, arch: str, sources: 
                         logger.info(f" ├── [✓] Found staged custom base APK for {package_name}: v{s_ver} ({s_apk.name})")
                         patched_custom_dir = patched_package_path / s_ver
                         existing_patched = [f for f in patched_custom_dir.glob("*.apk") if f.is_file()] if patched_custom_dir.is_dir() else []
-                        if not existing_patched or force:
+                        if not existing_patched or force or not has_current_inputs(s_ver, existing_patched):
                             target_versions_set.add((s_ver, True))
+                            rebuild = rebuild or bool(existing_patched)
+                            first_it = False
                         break
                 except Exception as e:
                     logger.debug(f"Could not read staged APK {s_apk}: {e}")
@@ -313,6 +334,12 @@ def check_patched_version(package_req: dict, patched: Path, arch: str, sources: 
 
             existing_apks = [f for f in patched_version_path.glob("*.apk") if f.is_file()]
             if existing_apks:
+                if not has_current_inputs(version, existing_apks):
+                    logger.info(" └── [!] Patch inputs changed, are unrecorded, or an ABI is pending for %s v%s; rebuilding.", package_name, version)
+                    target_versions_set.add(version_tup)
+                    first_it = False
+                    rebuild = True
+                    continue
                 filename = existing_apks[0].name
                 if first_it:
                     logger.info(f" └── [✓] {filename} latest version {version} already patched. Skipping package...")
@@ -330,7 +357,7 @@ def check_patched_version(package_req: dict, patched: Path, arch: str, sources: 
             # Preserve the CLI's version order (e.g. 21.10 before 21.9).
             priority = {value: index for index, value in enumerate(version_list)}
             ordered = sorted(target_versions_set, key=lambda v: (priority.get(v[0], len(priority)), not v[1]))
-            needs_patching[package_name] = {'target_versions': ordered, 'patch_attempt': 0}
+            needs_patching[package_name] = {'target_versions': ordered, 'patch_attempt': 0, 'rebuild': rebuild}
 
 
     logger.info("\n[*] SUMMARY: Packages in download list:")

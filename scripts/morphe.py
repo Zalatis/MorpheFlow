@@ -356,8 +356,9 @@ class Morphe:
         updated_repos = self.check_repo_update(new_repo_versions)
 
         if updated_repos:
-            self.build_repo_cache(updated_repos)  
-            self.write_repo_versions_json(new_repo_versions)
+            downloaded = self.build_repo_cache(updated_repos)
+            self.write_repo_versions_json({repo: version for repo, version in new_repo_versions.items()
+                                           if repo in downloaded})
 
         if all(repo in updated_repos for repo in self.repo_details):
             return updated_repos
@@ -448,12 +449,15 @@ class Morphe:
                         owner = self.repo_details[repo]['owner']
                         repo_name = self.repo_details[repo]['repo_name']
                         cached_repo_dir = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}"
-                        has_cached_mpp = cached_repo_dir.is_dir() and any(cached_repo_dir.iterdir())
+                        cached_bundles = list(cached_repo_dir.glob("*.mpp"))
+                        has_cached_mpp = bool(cached_bundles)
+                        tag = self.repo_details[repo].get("tag_name")
+                        tag_changed = bool(tag and not any(p.name.startswith(tag + "__") for p in cached_bundles))
 
                         cached_version = tuple(int(n) for n in cached_data[repo])
                         new_version = tuple(int(n) for n in new_repo_versions[repo])
 
-                        if new_version > cached_version or not has_cached_mpp:
+                        if tag_changed or new_version > cached_version or not has_cached_mpp:
                             if not has_cached_mpp:
                                 logger.info(f" └── [!] Cached bundle missing on disk for {owner}. Will add to updated repos list.")
                             else:
@@ -469,7 +473,8 @@ class Morphe:
 
         return repo_search
 
-    def build_repo_cache(self, updated_repos: dict[str, set[str]]) -> None:
+    def build_repo_cache(self, updated_repos: dict[str, set[str]]) -> set[str]:
+        downloaded = set()
         for repo in updated_repos:
             owner = self.repo_details[repo]['owner']
             repo_name = self.repo_details[repo]['repo_name']
@@ -523,29 +528,35 @@ class Morphe:
             dest = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}" / f"{tag_name}__{file_name}"
             dest.parent.mkdir(parents=True, exist_ok=True)
 
-            for item in dest.parent.iterdir():
-                if item.is_file():
-                    item.unlink(missing_ok=True)
-
+            # Keep the last working patch bundle until its replacement has
+            # been fully downloaded. A failed transfer must be retried later.
+            tmp_path = dest.with_suffix(".tmp")
             dl_headers = {"User-Agent": "MorpheDownloader"}
             try:
                 with requests.get(download_url, headers=dl_headers, stream=True, timeout=60) as r:
                     r.raise_for_status()
-                    tmp_path = dest.with_suffix(".tmp")
                     with open(tmp_path, "wb") as f:
                         for chunk in r.iter_content(chunk_size=128 * 1024):
                             if chunk:
                                 f.write(chunk)
-                    tmp_path.replace(dest)
+                    digest = mpp_asset.get("digest")
+                    if digest and digest.startswith("sha256:") and digest != "sha256:" + self.make_sha(tmp_path):
+                        raise ValueError("Patch bundle checksum mismatch")
                     if "instaprime" in repo_name.lower():
-                        self.adapt_instaprime_mpp(dest)
+                        self.adapt_instaprime_mpp(tmp_path)
+                    tmp_path.replace(dest)
+                    for item in dest.parent.glob("*.mpp"):
+                        if item != dest:
+                            item.unlink(missing_ok=True)
                     logger.info(f" └── [✓] Download complete for '{owner}': {dest.name}")
                     self.repo_details[repo]['cached_repo'] = {'cached_mpp_path': dest}
-            except requests.exceptions.RequestException as e:
+                    self.repo_details[repo].pop("sha", None)
+                    downloaded.add(repo)
+            except (requests.exceptions.RequestException, OSError, ValueError) as e:
                 logger.error(f" └── [!] Download failed for '{file_name}': {e}")
-                if "tmp_path" in locals() and tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
+                tmp_path.unlink(missing_ok=True)
                 continue
+        return downloaded
 
     def check_options_change(self, updated_repos: dict[str, set[str]]) -> dict[str, set[str]]:
         logger.info(f"\n[*] Checking for updates to options files...")
@@ -1013,7 +1024,35 @@ class Morphe:
     def get_patch_versions_main(self, enabled_patches_per_app: dict[str, dict[str, dict[str, str]]], enabled_repos: set[str]) -> tuple[dict[str, list[str]], dict[str, dict[str, dict[str, tuple[str, tuple[int, ...], str]]]]]:
         enabled_patches_per_app_versions = self.get_patch_versions(enabled_repos, enabled_patches_per_app)
         package_req = self.find_package_req(enabled_patches_per_app_versions)
+        self.patch_inputs_by_app = self.get_patch_inputs(enabled_patches_per_app_versions)
         return package_req, enabled_patches_per_app_versions
+
+    def get_patch_inputs(self, enabled_patches_per_app_versions):
+        """Fingerprint the actual cached bundles that supply enabled app patches.
+
+        Repository release tracking is global and can advance even when an APK
+        build fails. Store these inputs with each successful APK instead.
+        """
+        bundle_ids = {}
+        inputs = {}
+        for package, aliases in enabled_patches_per_app_versions.items():
+            repo_patches = {}
+            for sources in aliases.values():
+                for repo, patch in sources.items():
+                    repo_patches.setdefault(repo, set()).add(patch[0])
+            app_inputs = {}
+            for repo, patches in sorted(repo_patches.items()):
+                if repo not in bundle_ids:
+                    details = self.repo_details[repo]
+                    path = self.get_cached_repo_path(details["owner"], details["repo_name"], repo)
+                    if not path or not path.is_file():
+                        logger.warning("Cannot fingerprint missing patch bundle: %s", repo)
+                        continue
+                    bundle_ids[repo] = {"sha256": self.make_sha(path), "filename": path.name}
+                app_inputs[repo] = {**bundle_ids[repo], "patches": sorted(patches)}
+            if app_inputs and len(app_inputs) == len(repo_patches):
+                inputs[package] = app_inputs
+        return inputs
 
     def get_patch_versions(self, enabled_repos: set[str], enabled_patches_per_app: dict[str, dict[str, dict[str, str]]]) -> dict[str, dict[str, dict[str, tuple[str, tuple[int, ...], str]]]]: 
         logger.info(f"\n[*] Searching for patches in {len(enabled_repos)} repos:")
@@ -1620,6 +1659,11 @@ class Morphe:
         }
         if patch_version:
             entry['patch_version'] = patch_version
+        inputs = getattr(self, "patch_inputs_by_app", {}).get(package_name)
+        if inputs is not None:
+            entry["patch_inputs"] = inputs
+        if pending := getattr(self, "pending_variant_rebuilds", []):
+            entry["pending_abis"] = sorted(pending)
 
         patched_data.setdefault(package_name, {})[version_name] = entry
 
@@ -1642,6 +1686,21 @@ class Morphe:
                     json.dump(res_obj, rf, indent=2)
             except Exception as e:
                 logger.debug(f"Could not update result.json with VirusTotal hash: {e}")
+
+    def update_pending_variant_rebuilds(self, package, version, pending):
+        """Called under the registry lock after publishing a secondary ABI."""
+        path = self.state_dir / "patched.json"
+        with path.open(encoding="utf-8") as file:
+            registry = json.load(file)
+        entry = registry[package][version]
+        if pending:
+            entry["pending_abis"] = sorted(pending)
+        else:
+            entry.pop("pending_abis", None)
+        tmp = path.with_suffix(".tmp")
+        with tmp.open("w", encoding="utf-8") as file:
+            json.dump(registry, file, indent=2)
+        tmp.replace(path)
 
     def find_repo(self, patch: str, bundles: list[dict], target_shas: dict[str, str]) -> str:
         for bundle in bundles:

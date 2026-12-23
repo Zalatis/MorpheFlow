@@ -12,6 +12,20 @@ The server checks the stable MorpheApp/morphe-desktop release at startup and hou
 
 Docker and the cloud builder include a verified 2.7.0 fallback for official bundles and a separate 1.20.0 CLI for legacy community bundles. Bundles combined with official patches run under the newer CLI and must be compatible with it. Java 21 must include `java.net.http` and `keytool`. Standalone installs need Java 21 on PATH and network access on first use or a provisioned JAR. Older cached releases are retained. For manual rollback, stop builds, disable updates and move newer cached JARs outside the cache.
 
+## Automatic rebuilds when patches change
+
+Each successfully published APK records the fingerprints of the cached patch
+bundles supplying its enabled patches. A scheduled run rebuilds a matching app
+if any of those inputs changes, even when its Android version and first patch
+bundle filename are unchanged. Repositories not supplying enabled patches do
+not trigger rebuilds for that app. Legacy builds without complete fingerprints
+are rebuilt once. Failed builds retain the previous APK/registry as the baseline
+and are retried on subsequent runs. An existing ABI that failed to rebuild is
+kept pending until it or a universal APK is successfully published. Patch bundle download failures keep the
+previous cache and do not advance the global release cache. A release bundles
+multiple patches, so an updated bundle may require rebuilding several apps even
+when only some of the patches in it changed.
+
 ## Source selection
 
 Use **Pipeline & Settings** to choose a source for an app. Automatic mode tries Google Play first after local inputs and configured overrides. When a requested version is missing on Play, metadata from other providers can supply version codes for Play delivery. APKPure, APKCombo, Uptodown and Aptoide can also supply archives. APKMirror provides version codes. A configured source is preferred, with fallback on failure. A source may return 403, 404, rate limits or only recent releases. Verification of metadata alone does not guarantee delivery.

@@ -87,6 +87,12 @@ def _build_targets(upstream, target, pkg, details, downloader, morphe, enabled,
                    patched, striplibs, force, variant_cache):
     winner = None
     attempts = []
+    # If a previously distributed ABI cannot be rebuilt this time, keep it
+    # pending until a subsequent scheduled run succeeds (or universal succeeds).
+    previous_abis = {abi for abi in ARM if any(
+        p.is_file() for p in (patched / pkg).glob(f"*/**/*_patched_{abi}.apk")
+    )} if target == "universal" else set()
+    pending_abis = set(previous_abis)
     for arch in TARGETS if target == "universal" else (target,):
         log.info("[*] %s | Target architecture: %s", pkg, arch)
         try:
@@ -140,10 +146,18 @@ def _build_targets(upstream, target, pkg, details, downloader, morphe, enabled,
                 if metadata.result_dset.is_file():
                     metadata.result_dset.replace(report)
                 metadata = metadata._replace(output=output, result_dset=report)
+                if arch == "universal":
+                    pending_abis.clear()
+                else:
+                    pending_abis.discard(arch)
                 if winner is None:
+                    worker.pending_variant_rebuilds = sorted(pending_abis)
                     with registry_lock:
                         worker.write_patched_json(*metadata)
                     winner = (True, output, attempts, *result[3:])
+                elif previous_abis:
+                    with registry_lock:
+                        worker.update_pending_variant_rebuilds(pkg, winner[1].parent.name, pending_abis)
                 log.info("[✓] %s saved: %s", arch, output)
                 if arch == "universal":
                     break
