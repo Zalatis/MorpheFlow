@@ -16,7 +16,20 @@ from . import config_manager as config
 
 router = APIRouter()
 SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-MICROG = "app.revanced.android.gms"
+MICROG = "app.morphe.android.gms"
+LEGACY_MICROG = "app.revanced.android.gms"
+
+
+def current_package(package):
+    return MICROG if package == LEGACY_MICROG else package
+
+
+def read_selection(data):
+    # Resolve pre-8.0 companion entries without rewriting stored links or settings.
+    selection = json.loads(data)
+    for entry in selection["apps"]:
+        entry["package"] = current_package(entry["package"])
+    return selection
 
 
 def same_site(request: Request):
@@ -62,13 +75,13 @@ def serialize(selection):
     validate_slug(selection.slug)
     if selection.mode == "github" and not re.fullmatch(r"[\w-]+/[\w.-]+", selection.repo, re.ASCII):
         raise HTTPException(400, "Invalid GitHub repository.")
-    packages = [a.package for a in selection.apps]
+    packages = [current_package(a.package) for a in selection.apps]
     if not packages or len(packages) > 250 or len(set(packages)) != len(packages):
         raise HTTPException(400, "Choose between 1 and 250 distinct apps.")
     known = {app["package"] for app in config.get_apps_list()} | {MICROG}
     apps = []
-    for app in selection.apps:
-        if app.package not in known or not re.fullmatch(r"[\w.]+", app.package, re.ASCII):
+    for app, package in zip(selection.apps, packages):
+        if package not in known or not re.fullmatch(r"[\w.]+", package, re.ASCII):
             raise HTTPException(400, "An app is no longer configured. Refresh and try again.")
         if len(app.name) > 256 or len(app.additionalSettings) > 8192:
             raise HTTPException(400, "Invalid app configuration.")
@@ -91,14 +104,14 @@ def serialize(selection):
                 raise HTTPException(400, "Unsupported architecture selector.")
         if settings.keys() - allowed or any(not isinstance(v, (str, bool)) for v in settings.values()):
             raise HTTPException(400, "Unsupported Obtainium settings.")
-        apps.append({"package": app.package, "name": app.name, "additionalSettings": json.dumps(settings)})
+        apps.append({"package": package, "name": app.name, "additionalSettings": json.dumps(settings)})
     return json.dumps({"mode": selection.mode, "repo": selection.repo if selection.mode == "github" else "", "apps": apps})
 
 
 @admin.get("")
 def list_shares():
     with database() as db:
-        return [{"slug": slug, **json.loads(data)} for slug, data in db.execute("SELECT slug,data FROM shares ORDER BY slug")]
+        return [{"slug": slug, **read_selection(data)} for slug, data in db.execute("SELECT slug,data FROM shares ORDER BY slug")]
 
 
 @admin.get("/{slug}/available")
@@ -142,7 +155,7 @@ def package_page(slug: str):
     if not row:
         raise HTTPException(404, "Package not found.")
     name, data = row
-    selection = json.loads(data)
+    selection = read_selection(data)
     apps = []
     for entry in selection["apps"]:
         pkg = entry.pop("package")

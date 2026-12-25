@@ -1,5 +1,9 @@
 'use strict';
 
+// Loaded after app.js, before any direct, group or shared Obtainium export.
+// MicroG-RE 8 uses the Morphe namespace. Existing phone installs keep their old ID.
+MICROG_RE.package = 'app.morphe.android.gms';
+
 // Shares are managed by the self-hosted portal. Only /packages/<slug> is public.
 globalThis.obtainiumShares = (() => {
   const el = id => document.getElementById(id);

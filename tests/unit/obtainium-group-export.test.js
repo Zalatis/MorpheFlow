@@ -165,15 +165,21 @@ test('Obtainium HTML feeds extract the published build identity regardless of ve
 test('MicroG-RE uses one official universal APK in single and bulk Obtainium imports', async () => {
   const {runInNewContext} = await import('node:vm');
   const js = fs.readFileSync(path.join(ROOT_DIR, 'web/frontend/js/app.js'), 'utf8');
-  const id = 'app.revanced.android.gms';
+  const id = 'app.morphe.android.gms';
   const apps = [{package:'org.example.app', name:'Example'}, {package_name:id}];
   const ctx = {
     state:{configuredApps:apps}, morpheCatalogData:null,
     window:{location:{origin:'https://example.org'}},
-    document:{getElementById:()=>({classList:{add(){}},querySelector:()=>({})})}
+    document:{getElementById:()=>({classList:{add(){},toggle(){}},setAttribute(){},replaceChildren(){},querySelector:()=>({})})}
   };
   runInNewContext(js.slice(js.indexOf('const MICROG_RE ='), js.indexOf('function updateObtainiumExportJson(')),ctx);
   ctx.renderObtainiumAppsList = ctx.updateObtainiumExportJson = () => {};
+  const shares = fs.readFileSync(path.join(ROOT_DIR, 'web/frontend/js/obtainium-shares.js'), 'utf8');
+  const html = fs.readFileSync(path.join(ROOT_DIR, 'web/frontend/index.html'), 'utf8');
+  assert.match(html, /src="js\/app\.js[^"]*"[\s\S]*src="js\/obtainium-shares\.js/);
+  ctx.clearTimeout = clearTimeout;
+  ctx.location = ctx.window.location;
+  runInNewContext(shares, ctx);
   ctx.openObtainiumModal(true);
   const link = ctx.getObtainiumDirectDeepLink();
   assert.ok(link.startsWith('obtainium://app/'));
@@ -184,7 +190,7 @@ test('MicroG-RE uses one official universal APK in single and bulk Obtainium imp
   assert.equal(ctx.buildObtainiumAppPayload(id,'github').url,app.url);
   const filter = new RegExp(JSON.parse(app.additionalSettings).apkFilterRegEx);
   const variants = ['', '-noicon', '-icon-arm64-v8a', '-icon-armeabi-v7a', '-noicon-arm64-v8a', '-noicon-armeabi-v7a'];
-  assert.deepEqual(variants.filter(v=>filter.test('microg-7.6.2'+v+'.apk')), ['']);
+  assert.deepEqual(variants.filter(v=>filter.test('microg-8.0.0'+v+'.apk')), ['']);
   ctx.openObtainiumModal();
   assert.deepEqual(Array.from(ctx.getObtainiumExportPayload().apps,a=>a.id),[id,'org.example.app']);
   ctx.filterObtainiumApps('microg');

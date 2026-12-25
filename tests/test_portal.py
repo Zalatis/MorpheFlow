@@ -432,6 +432,7 @@ class PortalTests(unittest.TestCase):
         script = BeautifulSoup(page.content, "html.parser").script.string
         entries, _ = json.JSONDecoder().raw_decode(script.split("const apps = ")[1])
         self.assertEqual(entries[0]["url"], "/obtainium/" + self.pkg + "?format=html")
+        self.assertEqual(entries[1]["id"], "app.morphe.android.gms")
         self.assertEqual(entries[1]["url"], "https://github.com/MorpheApp/MicroG-RE")
         self.assertEqual(json.loads(entries[0]["additionalSettings"])["installedVersionMatch"], "off")
         self.assertFalse(json.loads(entries[0]["additionalSettings"])["versionDetection"])
@@ -449,6 +450,25 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(self.client.delete(api + "/new").status_code, 200)
         self.assertEqual(self.client.get("/packages/new").status_code, 404)
         self.assertEqual(self.client.delete(api + "/new").status_code, 404)
+
+    def test_existing_microg_shares_use_new_id_without_recreation(self):
+        import json
+        from web.backend.shares import database
+        api = "/api/obtainium-packages"
+        old = {"package": "app.revanced.android.gms", "name": "MicroG-RE", "additionalSettings": "{}"}
+        current = {**old, "package": "app.morphe.android.gms"}
+        share = {"mode": "github", "repo": "example/releases", "apps": [old]}
+        with database() as db:
+            db.execute("INSERT INTO shares VALUES (?, ?)", ("old", json.dumps(share)))
+        self.assertEqual(self.client.get(api).json()[0]["apps"], [current])
+        page = self.client.get("/packages/old").text
+        self.assertIn(current["package"], page)
+        self.assertNotIn(old["package"], page)
+        self.assertIn("https://github.com/MorpheApp/MicroG-RE", page)
+        payload = {**share, "slug": "old", "apps": [current]}
+        self.assertEqual(self.client.put(api + "/old", json=payload).status_code, 200)
+        payload["apps"].append(old)
+        self.assertEqual(self.client.put(api + "/old", json=payload).status_code, 400)
 
     def test_shares_reject_invalid_names_apps_and_cross_origin_requests(self):
         api = "/api/obtainium-packages"
