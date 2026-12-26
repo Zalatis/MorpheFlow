@@ -110,6 +110,24 @@ class PortalTests(unittest.TestCase):
         self.assertIs(files["Test"]["patches"]["Example"]["enabled"], False)
         self.assertEqual(self.provision(editing=True, connected_repos=[])["repos"], [official])
 
+    def test_photos_runtime_survives_store_and_drawer_edits(self):
+        self.pkg = "com.google.android.apps.photos"
+        repo = "https://github.com/k4z3x0r/kazexor-patches"
+        name = "GmsCore / MicroG-RE support"
+        clone = "Install beside stock Photos (Clone)"
+        target = {"clonePackageName": "app.morphe.android.apps.photos"}
+        runtime = {"repo": repo, "name": name, "options": {"microgVariant": "microg_re"}}
+        self.provision(connected_repos=[repo], patches=[
+            runtime, {"repo": repo, "name": clone, "options": target}
+        ])
+        runtime["options"]["microgVariant"] = "morphe_gms"
+        self.provision(editing=True, connected_repos=[repo], patches=[runtime])
+        del runtime["options"]
+        self.provision(editing=True, connected_repos=[repo], patches=[runtime])
+        saved = self.client.get("/api/options/" + self.pkg).json()["files"]["k4z3x0r"]["patches"]
+        self.assertEqual(saved[name], {"enabled": True, "options": {"microgVariant": "morphe_gms"}})
+        self.assertEqual(saved[clone]["options"], target)
+
     def test_store_selection_survives_first_add_reload_and_edit(self):
         self.pkg = "com.spocky.projengmenu"
         repo = "https://github.com/hyzor/hyzor-morphe-patches"
