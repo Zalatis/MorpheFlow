@@ -11,6 +11,59 @@
     original_microg: 'Original MicroG ROM (signature spoofing)'
   };
 
+  function runtimeField(item) {
+    const field = document.createElement('div');
+    field.className = 'prov-patch-desc';
+    field.textContent = 'MicroG runtime variant';
+    const select = document.createElement('select');
+    select.className = 'form-input';
+    select.dataset.photosRuntime = '';
+    select.setAttribute('aria-label', field.textContent);
+    select.style.cssText = 'display:block;width:100%;min-width:0;margin-top:0.35rem';
+    // The Store may only know the enabled flag. Never replace an unseen saved value.
+    const saved = item.options?.microgVariant;
+    if (!Object.hasOwn(variants, saved)) {
+      select.add(new Option('Keep saved value or patch default', '', true, true));
+      select.options[0].disabled = true;
+    }
+    for (const [value, label] of Object.entries(variants)) {
+      select.add(new Option(label, value, false, value === saved));
+    }
+    field.append(select);
+    return {field, select};
+  }
+
+  // Overview's Patch Manager has its own draft and two independently filtered lists.
+  // Keep one selector above both lists so search and bulk actions cannot recreate it.
+  const modal = document.getElementById('modal-applied-patches');
+  const slot = document.getElementById('applied-photos-runtime');
+  if (modal && slot) {
+    new MutationObserver(() => {
+      slot.hidden = true;
+      slot.replaceChildren();
+      if (!modal.classList.contains('open') || currentAppliedPkg !== pkg) return;
+      const item = [...currentManagePatchesState.values()].find(p =>
+        p.name === patch && mfRepoKey(p.repo) === repo);
+      if (!item) return;
+      const {field, select} = runtimeField(item);
+      slot.append(field);
+      slot.hidden = false;
+      select.onchange = () => {
+        if (currentManagePatchesState.get(item.key) !== item) return;
+        item.options = {...item.options, microgVariant: select.value};
+        if (!item.enabled) toggleManagePatch(item.key, true);
+      };
+      // The manager loads only switches into its draft. Read the saved variant
+      // for display without overwriting an edit made while the request was in flight.
+      mfReadOptions(pkg, currentAppliedBundles, mfConnected(pkg)).then(files => {
+        const saved = files[item.repo]?.patches?.[patch]?.options?.microgVariant;
+        if (slot.contains(select) && !item.options && Object.hasOwn(variants, saved)) {
+          select.value = saved;
+        }
+      }).catch(() => { /* Keep the neutral placeholder if the options are unavailable. */ });
+    }).observe(modal, {attributes:true, attributeFilter:['class']});
+  }
+
   function render(container, drawer) {
     const draft = drawer ? null : storePatchDraft;
     if ((drawer ? currentDrawerPkg : draft?.pkg) !== pkg) return;
@@ -23,23 +76,7 @@
       const row = checkbox.closest('.prov-patch-item');
       if (!row || row.querySelector('[data-photos-runtime]')) continue;
 
-      const field = document.createElement('div');
-      field.className = 'prov-patch-desc';
-      field.textContent = 'MicroG runtime variant';
-      const select = document.createElement('select');
-      select.className = 'form-input';
-      select.dataset.photosRuntime = '';
-      select.setAttribute('aria-label', field.textContent);
-      select.style.cssText = 'display:block;width:100%;min-width:0;margin-top:0.35rem';
-      // The Store may only know the enabled flag. Never replace an unseen saved value.
-      const saved = item.options?.microgVariant;
-      if (!Object.hasOwn(variants, saved)) {
-        select.add(new Option('Keep saved value or patch default', '', true, true));
-        select.options[0].disabled = true;
-      }
-      for (const [value, label] of Object.entries(variants)) {
-        select.add(new Option(label, value, false, value === saved));
-      }
+      const {field, select} = runtimeField(item);
       select.onchange = () => {
         if (!drawer && (draft !== storePatchDraft || draft.saving)) return;
         item.options = {...item.options, microgVariant: select.value};
@@ -58,7 +95,6 @@
           }
         }
       };
-      field.append(select);
       (drawer ? row : row.querySelector('.prov-patch-content')).append(field);
     }
   }
